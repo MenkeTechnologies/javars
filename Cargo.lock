@@ -436,9 +436,9 @@ checksum = "77ce24cb58228fbb8aa041425bb1050850ac19177686ea6e0f41a70416f56fdb"
 
 [[package]]
 name = "fusevm"
-version = "0.26.9"
+version = "0.26.10"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "52e9c630b03b4cd39bdec854806a9f6b93f24e29c9e0c7008a9d80b67c291d32"
+checksum = "69e8f11425d704c63ac07dd6085f61d2b6b6280026064e5e79a0a198a357dc5a"
 dependencies = [
  "base64",
  "bincode",
@@ -582,7 +582,7 @@ checksum = "8f42a60cbdf9a97f5d2305f08a87dc4e09308d1276d28c869c684d7777685682"
 
 [[package]]
 name = "javars"
-version = "0.1.13"
+version = "0.1.14"
 dependencies = [
  "fancy-regex",
  "fusevm",
