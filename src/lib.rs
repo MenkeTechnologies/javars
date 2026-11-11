@@ -11,6 +11,7 @@ pub mod banner;
 pub mod cli;
 pub mod compiler;
 pub mod dap;
+pub mod embed;
 pub mod fdlibm;
 pub mod flow;
 pub mod host;
@@ -37,6 +38,7 @@ pub mod unicode_tables;
 pub mod uninames;
 
 pub use banner::version_banner;
+pub use embed::run_program;
 use fusevm::{VMResult, Value, VM};
 
 /// Parse Java `src` to an AST. Inline `rust { ... }` FFI blocks are desugared to

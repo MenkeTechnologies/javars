@@ -177,6 +177,29 @@ Buzz
 ...
 ```
 
+### Embedding
+
+The `javars` library crate runs a whole program from Rust:
+
+```rust
+pub fn run_program(src: &str, input: &str) -> Result<String, String>
+```
+
+`input` is the program's `System.in` (every `Scanner`, `BufferedReader` and
+`System.in.read` over it); the return value is everything it wrote to
+`System.out`, which never reaches the process stdout. Each call runs on its own
+interpreter thread with a fresh heap, so calls from several threads at once
+keep their output apart. A parse or compile error, an uncaught exception, a
+nonzero `System.exit`, or an internal panic is `Err`; `System.exit(0)` is `Ok`
+with the output so far. `System.err` still goes to the process stderr.
+
+```rust
+let src = r#"import java.util.*;
+public class Main { public static void main(String[] a) {
+    System.out.println(new Scanner(System.in).nextInt() * 2); } }"#;
+assert_eq!(javars::run_program(src, "21\n")?, "42\n");
+```
+
 ---
 
 ## [0x03] LANGUAGE FEATURES

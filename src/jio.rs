@@ -149,6 +149,18 @@ thread_local! {
     static STDIN: RefCell<Cursor> = RefCell::new(Cursor::default());
 }
 
+/// Serve `input` as this thread's `System.in` instead of the process stdin:
+/// every reader over `System.in` sees exactly these characters, then end of
+/// input. `None` restores the process stdin. Refused, like a stdin line, when
+/// `input` holds a character javars reserves for an unpaired surrogate.
+pub fn set_stdin_text(input: Option<&str>) -> Result<(), String> {
+    if let Some(c) = input.and_then(|s| s.chars().find(|c| crate::jstr::is_reserved(*c as u32))) {
+        return Err(crate::jstr::reserved_message(c as u32));
+    }
+    STDIN.with(|s| *s.borrow_mut() = input.map(Cursor::text).unwrap_or_default());
+    Ok(())
+}
+
 /// `Character.isWhitespace`: the Unicode space separators except the
 /// non-breaking ones, plus the ASCII controls `\t \n \u000B \f \r` and the
 /// four information separators `\u001C`–`\u001F`.

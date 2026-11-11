@@ -14342,6 +14342,47 @@ fn with_writer<R>(id: u32, f: impl FnOnce(&mut crate::jio::Writer) -> R) -> Opti
     })
 }
 
+thread_local! {
+    /// An embedded run's stdout buffer (see [`crate::embed`]). `None` (the
+    /// CLI case) writes to the process stdout.
+    static STDOUT_CAPTURE: RefCell<Option<String>> = const { RefCell::new(None) };
+}
+
+/// Route this thread's program stdout into a buffer and serve `input` as its
+/// `System.in`, until [`end_embedded_io`]. Fails when `input` holds a character
+/// javars reserves.
+pub fn begin_embedded_io(input: &str) -> Result<(), String> {
+    crate::jio::set_stdin_text(Some(input))?;
+    STDOUT_CAPTURE.with(|c| *c.borrow_mut() = Some(String::new()));
+    Ok(())
+}
+
+/// Restore the process stdin/stdout for this thread and return what the
+/// program printed since [`begin_embedded_io`].
+pub fn end_embedded_io() -> String {
+    let _ = crate::jio::set_stdin_text(None);
+    STDOUT_CAPTURE
+        .with(|c| c.borrow_mut().take())
+        .unwrap_or_default()
+}
+
+/// The one stdout path for program output (`System.out` through `print_args`
+/// and through writers over it): the embedded buffer when one is active,
+/// otherwise the process stdout. `text` is already encoded for output.
+fn write_stdout(text: &str) {
+    use std::io::Write;
+    let captured = STDOUT_CAPTURE.with(|c| match c.borrow_mut().as_mut() {
+        Some(buf) => {
+            buf.push_str(text);
+            true
+        }
+        None => false,
+    });
+    if !captured {
+        let _ = std::io::stdout().lock().write_all(text.as_bytes());
+    }
+}
+
 /// Write `text` to one of the process streams, unless it has been closed.
 fn std_emit(err: bool, text: &str) {
     use std::io::Write;
@@ -14352,7 +14393,7 @@ fn std_emit(err: bool, text: &str) {
     if err {
         let _ = std::io::stderr().lock().write_all(text.as_bytes());
     } else {
-        let _ = std::io::stdout().lock().write_all(text.as_bytes());
+        write_stdout(&text);
     }
 }
 
@@ -21154,9 +21195,9 @@ fn print_args(vm: &mut VM, argc: u8, newline: bool, err: bool) -> Value {
     if let Some(f) = vals.iter().find_map(stale_view) {
         return raise(vm, f);
     }
-    // Format once, then write to the selected stream. Boxing the lock keeps the
-    // two branches on one write path. Rendering runs user `toString()` bodies,
-    // which may themselves print — so it happens before the lock is taken, and a
+    // Format once, then write to the selected stream in one write. Rendering
+    // runs user `toString()` bodies, which may themselves print — so it happens
+    // before anything is written, and a
     // throwable one of them raised aborts the write rather than emitting the
     // half-built text.
     let text: String = if any_user_tostring(vm) {
@@ -21172,16 +21213,14 @@ fn print_args(vm: &mut VM, argc: u8, newline: bool, err: bool) -> Value {
     if STD_CLOSED.with(Cell::get)[usize::from(err)] {
         return Value::Undef;
     }
-    let stdout = std::io::stdout();
-    let stderr = std::io::stderr();
-    let mut lock: Box<dyn Write> = if err {
-        Box::new(stderr.lock())
-    } else {
-        Box::new(stdout.lock())
-    };
-    let _ = write!(lock, "{}", jstr::encoded(&text));
+    let mut text = jstr::encoded(&text).into_owned();
     if newline {
-        let _ = writeln!(lock);
+        text.push('\n');
+    }
+    if err {
+        let _ = std::io::stderr().lock().write_all(text.as_bytes());
+    } else {
+        write_stdout(&text);
     }
     // `println`/`print` are `void`; the CallBuiltin result is discarded by a
     // trailing Pop in statement position.
