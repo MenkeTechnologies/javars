@@ -18025,7 +18025,7 @@ fn matcher_method(
             }
             let mut out = String::new();
             loop {
-                let rep = invoke_closure(vm, f, &[recv.clone()]);
+                let rep = invoke_closure(vm, f, std::slice::from_ref(recv));
                 if PENDING.with(|p| p.borrow().is_some()) {
                     return Some(Ok(Value::Undef));
                 }
