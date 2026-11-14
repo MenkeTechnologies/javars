@@ -6919,7 +6919,10 @@ impl Compiler {
         let overloaded = self
             .ref_arity_hint
             .filter(|n| stdlib_static_ref_arities(name, method).contains(n));
-        if let Some(arity) = stdlib_static_ref_arity(name, method).or(overloaded) {
+        // The target's arity picks among a static's overloads first, so a name
+        // listed in both tables (`Integer::toString`) still reaches its
+        // two-argument form under a two-parameter target.
+        if let Some(arity) = overloaded.or_else(|| stdlib_static_ref_arity(name, method)) {
             let ps = mk(arity);
             return Ok(Some(lambda(
                 ps.clone(),
@@ -13287,6 +13290,7 @@ fn static_call_java_type(class: &str, method: &str) -> Option<&'static str> {
             "Character",
             "isIdeographic"
             | "isDefined"
+            | "isTitleCase"
             | "isDigit"
             | "isLetter"
             | "isLetterOrDigit"
@@ -13673,12 +13677,16 @@ fn collection_instance_ref_arity(method: &str) -> Option<usize> {
 /// The parameter counts of a modeled stdlib static overloaded on *arity*,
 /// whose reference only a target's arity resolves: `Arrays::stream` is
 /// `stream(T[])` for a one-parameter interface and the `(array, from, to)`
-/// form for a three-parameter one. Each is static-only, so no instance method
-/// makes the reference ambiguous the way `Integer::toString` is.
+/// form for a three-parameter one. A wrapper's `toString` is here too: its
+/// instance `toString()` competes only where `javac` rejects the reference as
+/// ambiguous, so the static overload the arity picks is the one reading.
 fn stdlib_static_ref_arities(class: &str, method: &str) -> &'static [usize] {
     match (class, method) {
         ("Arrays", "stream") => &[1, 3],
         ("Objects", "toString" | "requireNonNull") => &[1, 2],
+        // `toString(int)` and the radix `toString(int, int)`; see
+        // [`stdlib_static_ref_arity`] for why the static is the only reading.
+        ("Integer" | "Long", "toString") => &[1, 2],
         _ => &[],
     }
 }
@@ -13788,7 +13796,7 @@ fn stdlib_static_ref_arity(class: &str, method: &str) -> Option<usize> {
             | "isJavaIdentifierStart" | "isJavaIdentifierPart" | "getNumericValue"
             | "charCount" | "toString"
             | "toUpperCase" | "toLowerCase" | "toTitleCase" | "toChars" | "isDefined" | "getName"
-            | "isIdeographic" | "getType" | "isSurrogate" | "isHighSurrogate"
+            | "isIdeographic" | "isTitleCase" | "getType" | "isSurrogate" | "isHighSurrogate"
             | "isLowSurrogate" | "isValidCodePoint" | "isBmpCodePoint"
             | "isSupplementaryCodePoint",
         )
@@ -13812,6 +13820,18 @@ fn stdlib_static_ref_arity(class: &str, method: &str) -> Option<usize> {
         // The remaining static-only wrapper members with a single public arity.
         ("Float", "parseFloat") | ("Double" | "Float", "isFinite") | ("Integer" | "Long", "decode") => 1,
         ("Boolean", "logicalAnd" | "logicalOr" | "logicalXor") => 2,
+        // A wrapper's `toString` reference names both the static
+        // `toString(prim)` and the inherited instance `toString()`. JLS 15.13.1
+        // admits the unbound instance reading only when the first parameter is a
+        // subtype of the wrapper, and `javac` then reports the reference ambiguous
+        // (`Function<Integer, String> f = Integer::toString` does not compile);
+        // under a primitive parameter (`IntFunction`, `IntStream.mapToObj`) only
+        // the static applies. Every program the reference compiles therefore
+        // calls the static, which renders a primitive argument as the `String`
+        // an unbound call on it would not. `Integer`'s and `Long`'s radix
+        // overload is chosen by a two-parameter target through
+        // [`stdlib_static_ref_arities`].
+        ("Integer" | "Long" | "Short" | "Byte" | "Double" | "Float" | "Boolean", "toString") => 1,
         // The `Collections` factories and wrappers with one public arity — the
         // finisher a `collectingAndThen` is written with
         // (`Collections::unmodifiableList`). `max`/`min`/`sort`/`shuffle` are
@@ -13877,8 +13897,8 @@ fn builder_instance_ref_arity(method: &str) -> Option<usize> {
 fn string_instance_ref_arity(method: &str) -> Option<usize> {
     Some(match method {
         "length" | "isEmpty" | "toUpperCase" | "toLowerCase" | "trim" | "strip"
-        | "stripLeading" | "stripTrailing" | "isBlank" | "chars" | "codePoints" | "lines"
-        | "intern" | "hashCode" => 0,
+        | "stripLeading" | "stripTrailing" | "stripIndent" | "isBlank" | "chars" | "codePoints"
+        | "lines" | "intern" | "hashCode" => 0,
         "charAt"
         | "matches"
         | "contentEquals"

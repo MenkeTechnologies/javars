@@ -380,7 +380,8 @@ Implemented and checked against the reference `java`:
   `Pattern.compile` (with `CASE_INSENSITIVE`, `DOTALL` and `LITERAL`) and
   `Matcher` run on the same engine: `find`/`find(int)`/`matches`/`lookingAt`,
   `group` by number or name, `start`/`end` in UTF-16 indices, `groupCount`,
-  `reset`, `replaceAll`/`replaceFirst`, `appendReplacement`/`appendTail`,
+  `reset`, `replaceAll`/`replaceFirst` (with a replacement string or a
+  `Function<MatchResult, String>` applied per match), `appendReplacement`/`appendTail`,
   `results()`/`toMatchResult()`, plus `Pattern.matches`/`quote`/`split`/
   `splitAsStream` and `Matcher.quoteReplacement`, with the JDK's
   empty-match stepping and its `No match found` / `No group N` exceptions.
@@ -666,7 +667,7 @@ bit-twiddling (`bitCount`, `reverse`, `reverseBytes`, `highestOneBit`,
 `lowestOneBit`, `numberOfLeading`/`TrailingZeros`, `rotateLeft`/`rotateRight`,
 each answering at its declared width) and constant statics,
 `Boolean.parseBoolean`, the `Character` predicates (with `getType`,
-`getNumericValue`, `isIdeographic`, `isDefined`, the emoji predicates and `getName`
+`getNumericValue`, `isIdeographic`, `isDefined`, `isTitleCase`, the emoji predicates and `getName`
 answering from data `scripts/GenUnicodeTables.java` generates from the JDK's
 own answers for every code point), the `java.util.Objects`
 statics (`hashCode`/`hash`/`toString`/`isNull`/`nonNull`/`equals`/

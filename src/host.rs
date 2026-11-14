@@ -13542,6 +13542,58 @@ fn string_method(s: &str, method: &str, args: &[Value]) -> Result<Value, Fault> 
             StreamKind::Ref,
         )),
         ("translateEscapes", 0) => translate_escapes(s).map(Value::str),
+        // `stripIndent()`, ported from `String.java`: a text ending in a line
+        // terminator opts out of outdenting; otherwise the outdent is the least
+        // leading whitespace of a non-blank line, and of the last line when it
+        // is blank. Each line loses that much (at most its own leading
+        // whitespace) and all its trailing whitespace, a blank line becoming
+        // empty; the lines are joined with `\n`, plus one more on opt-out.
+        // Every whitespace character is in the BMP, so counting `char`s here
+        // counts the UTF-16 units the JDK's indices do.
+        ("stripIndent", 0) => {
+            if s.is_empty() {
+                return Ok(Value::str(String::new()));
+            }
+            let opt_out = s.ends_with(['\n', '\r']);
+            let lines = java_lines(s);
+            let leading = |l: &str| l.chars().take_while(|&c| java_is_whitespace(c)).count();
+            let blank = |l: &str| leading(l) == l.chars().count();
+            let outdent = if opt_out {
+                0
+            } else {
+                let mut o = lines
+                    .iter()
+                    .filter(|l| !blank(l))
+                    .map(|l| leading(l))
+                    .min()
+                    .unwrap_or(usize::MAX);
+                if let Some(last) = lines.last().filter(|l| blank(l)) {
+                    o = o.min(last.chars().count());
+                }
+                o
+            };
+            let stripped: Vec<String> = lines
+                .iter()
+                .map(|l| {
+                    if blank(l) {
+                        return String::new();
+                    }
+                    let trailing = l
+                        .chars()
+                        .rev()
+                        .take_while(|&c| java_is_whitespace(c))
+                        .count();
+                    let from = outdent.min(leading(l));
+                    let n = l.chars().count();
+                    l.chars().skip(from).take(n - trailing - from).collect()
+                })
+                .collect();
+            let mut out = stripped.join("\n");
+            if opt_out {
+                out.push('\n');
+            }
+            Ok(Value::str(out))
+        }
         // `indent(n)`: `lines()`, each given `n` leading spaces or relieved of
         // up to `-n` leading whitespace characters (all of them for
         // `Integer.MIN_VALUE`), joined with `\n` and ended with one.
@@ -17132,6 +17184,13 @@ fn static_method(class: &str, method: &str, args: &[Value]) -> Result<Value, Fau
                 lookup(EMOJI, code_point_arg(&args[0]), 0) & bit != 0,
             ))
         }
+        // The JDK's `isTitleCase` is `getType(cp) == TITLECASE_LETTER`.
+        ("Character", "isTitleCase", 1) => {
+            use crate::unicode_tables::{lookup, GENERAL_CATEGORY};
+            Ok(Value::bool(
+                lookup(GENERAL_CATEGORY, code_point_arg(&args[0]), 0) == 3,
+            ))
+        }
         ("Character", "isIdeographic", 1) => {
             use crate::unicode_tables::{lookup, IDEOGRAPHIC};
             Ok(Value::bool(
@@ -17944,6 +18003,58 @@ fn matcher_method(
             flags,
             source,
         }))));
+    }
+    // `replaceAll(Function<MatchResult, String>)` and its `replaceFirst`
+    // sibling, ported from `Matcher.java`: `reset()`, then per `find()` the
+    // replacer is applied to the matcher itself (so it reads the live match)
+    // and its answer goes through `appendReplacement` — `$n` and `\` in it are
+    // expanded exactly as in a replacement string — and `appendTail` closes
+    // the text. With no match the text is returned unchanged; `replaceFirst`
+    // stops after the first replacement, leaving that match current.
+    if let ("replaceAll" | "replaceFirst", [f]) = (method, args) {
+        if is_callable(vm, f) {
+            let first_only = method == "replaceFirst";
+            let found = with_matcher(recv, |m| {
+                m.reset();
+                m.find()
+            })?;
+            match found {
+                Err(e) => return Some(Err(e)),
+                Ok(false) => return with_matcher(recv, |m| Ok(Value::str(m.text.clone()))),
+                Ok(true) => {}
+            }
+            let mut out = String::new();
+            loop {
+                let rep = invoke_closure(vm, f, &[recv.clone()]);
+                if PENDING.with(|p| p.borrow().is_some()) {
+                    return Some(Ok(Value::Undef));
+                }
+                if matches!(rep, Value::Undef) {
+                    return Some(Err(Fault::java("NullPointerException", String::new())));
+                }
+                let step = with_matcher(recv, |m| {
+                    m.check_match()?;
+                    let first = m.first.expect("checked");
+                    out.push_str(&m.text[m.append_pos..first]);
+                    out.push_str(&m.expanded(&rep.as_str_cow())?);
+                    m.append_pos = m.last;
+                    if first_only {
+                        Ok(false)
+                    } else {
+                        m.find()
+                    }
+                })?;
+                match step {
+                    Err(e) => return Some(Err(e)),
+                    Ok(true) => continue,
+                    Ok(false) => break,
+                }
+            }
+            return with_matcher(recv, |m| {
+                out.push_str(&m.text[m.append_pos..]);
+                Ok(Value::str(out))
+            });
+        }
     }
     if let Some(piece) = appended {
         let sb = &args[0];

@@ -999,6 +999,12 @@ System.out.println(b[0] + " " + new String(b));   // 104 hi</code></pre>
           <p>The lines, split on terminators rather than separators: a trailing newline ends the last line instead of starting an empty one, so <code>"a\\n"</code> is one line and <code>""</code> is none. All of <code>\\n</code>, <code>\\r\\n</code> and a lone <code>\\r</code> terminate.</p>
           <pre><code class="lang-java">System.out.println("a\\nb\\n".lines().count());   // 2</code></pre>
         </article>
+        <article class="doc-entry" id="doc-string-methods-24">
+          <h3><a class="doc-anchor" href="#doc-string-methods-24">#</a> <code>stripIndent</code></h3>
+          <pre><code class="lang-java">String stripIndent()</code></pre>
+          <p><code>String.java</code>'s algorithm: unless the text ends in a line terminator, the outdent is the least leading whitespace of a non-blank line (and of a blank last line); each line loses that much and all its trailing whitespace, and the lines are rejoined with <code>\n</code>. A text ending in a terminator is not outdented and keeps one trailing <code>\n</code>.</p>
+          <pre><code class="lang-java">System.out.println("  ab  ".stripIndent() + "|");   // ab|</code></pre>
+        </article>
       </section>
 
       <section class="tutorial-section" id="ch-static-library">
@@ -1062,7 +1068,7 @@ System.out.println(new BigDecimal("1.23456789").round(mc));   // 1.2345</code></
         <article class="doc-entry" id="doc-static-library-9">
           <h3><a class="doc-anchor" href="#doc-static-library-9">#</a> <code>Matcher</code></h3>
           <pre><code class="lang-java">boolean find()   |   find(int)   |   matches()   |   lookingAt()   |   String group([int | String])   |   int start([g])   |   int end([g])</code></pre>
-          <p>The JDK's matcher state over one input: <code>find</code> resumes after the last match (one character on after an empty one), <code>matches</code>/<code>lookingAt</code> anchor at the whole input or its start, <code>group</code> answers <code>null</code> for a group that did not take part, and indices are UTF-16. <code>groupCount</code>, <code>reset([input])</code>, <code>replaceAll</code>/<code>replaceFirst</code>, <code>appendReplacement</code>/<code>appendTail</code>, <code>results()</code> and <code>toMatchResult()</code> are supported; with no current match the accessors throw <code>IllegalStateException: No match found</code>.</p>
+          <p>The JDK's matcher state over one input: <code>find</code> resumes after the last match (one character on after an empty one), <code>matches</code>/<code>lookingAt</code> anchor at the whole input or its start, <code>group</code> answers <code>null</code> for a group that did not take part, and indices are UTF-16. <code>groupCount</code>, <code>reset([input])</code>, <code>replaceAll</code>/<code>replaceFirst</code> (with a replacement string or a <code>Function&lt;MatchResult, String&gt;</code> whose answer is expanded per match), <code>appendReplacement</code>/<code>appendTail</code>, <code>results()</code> and <code>toMatchResult()</code> are supported; with no current match the accessors throw <code>IllegalStateException: No match found</code>.</p>
           <pre><code class="lang-java">Matcher m = p.matcher("bob@site");
 while (m.find()) System.out.println(m.group(2));</code></pre>
         </article>
@@ -1464,7 +1470,7 @@ System.out.println(Arrays.toString(p));   // [1, 3, 6, 10]</code></pre>
         </article>
         <article class="doc-entry" id="doc-static-library-75">
           <h3><a class="doc-anchor" href="#doc-static-library-75">#</a> <code>Character.isDigit</code></h3>
-          <pre><code class="lang-java">boolean Character.isDigit(char c)   |   isLetter   |   isLetterOrDigit   |   isAlphabetic   |   isSpaceChar   |   isISOControl   |   isWhitespace   |   isUpperCase   |   isLowerCase</code></pre>
+          <pre><code class="lang-java">boolean Character.isDigit(char c)   |   isLetter   |   isLetterOrDigit   |   isAlphabetic   |   isSpaceChar   |   isISOControl   |   isWhitespace   |   isUpperCase   |   isLowerCase   |   isTitleCase</code></pre>
           <p>Unicode general-category predicates, as Java defines them: <code>isDigit</code> is DECIMAL_DIGIT_NUMBER in every script (<code>'٣'</code> is a digit), <code>isLetter</code> excludes the <code>Other_Alphabetic</code> marks and letter numbers that <code>isAlphabetic</code> includes, <code>isSpaceChar</code> counts the no-break spaces that <code>isWhitespace</code> does not. A sweep of all 65,536 <code>char</code> values is byte-identical to openjdk 27.</p>
           <pre><code class="lang-java">System.out.println(Character.isDigit('\u0663') + " " + Character.isLetter('\u0345'));   // true false</code></pre>
         </article>
@@ -2695,7 +2701,7 @@ System.out.println(pi.apply("21"));   // 21</code></pre>
         <article class="doc-entry" id="doc-method-references-5">
           <h3><a class="doc-anchor" href="#doc-method-references-5">#</a> <code>String::instanceMethod</code></h3>
           <pre><code class="lang-java">Function f = String::toUpperCase;</code></pre>
-          <p>An unbound reference to a <code>java.lang.String</code> method, taking the receiver as its first parameter. The no-argument ones (<code>length</code>, <code>isEmpty</code>, <code>isBlank</code>, <code>strip</code>/<code>stripLeading</code>/<code>stripTrailing</code>, <code>trim</code>, the case maps, <code>chars</code>, <code>codePoints</code>, <code>lines</code>, <code>intern</code>, <code>hashCode</code>) and the one-argument ones (<code>charAt</code>, <code>contains</code>, <code>startsWith</code>, <code>endsWith</code>, <code>matches</code>, <code>contentEquals</code>, <code>equals</code>, <code>equalsIgnoreCase</code>, <code>concat</code>, <code>repeat</code>, <code>compareTo</code>, <code>compareToIgnoreCase</code>) are modeled, as is the two-argument <code>replace</code>. <code>substring</code> and <code>indexOf</code> are excluded for the same arity-ambiguity reason.</p>
+          <p>An unbound reference to a <code>java.lang.String</code> method, taking the receiver as its first parameter. The no-argument ones (<code>length</code>, <code>isEmpty</code>, <code>isBlank</code>, <code>strip</code>/<code>stripLeading</code>/<code>stripTrailing</code>/<code>stripIndent</code>, <code>trim</code>, the case maps, <code>chars</code>, <code>codePoints</code>, <code>lines</code>, <code>intern</code>, <code>hashCode</code>) and the one-argument ones (<code>charAt</code>, <code>contains</code>, <code>startsWith</code>, <code>endsWith</code>, <code>matches</code>, <code>contentEquals</code>, <code>equals</code>, <code>equalsIgnoreCase</code>, <code>concat</code>, <code>repeat</code>, <code>compareTo</code>, <code>compareToIgnoreCase</code>) are modeled, as is the two-argument <code>replace</code>. <code>substring</code> and <code>indexOf</code> are excluded for the same arity-ambiguity reason.</p>
           <pre><code class="lang-java">Function up = String::toUpperCase;
 System.out.println(up.apply("abc"));   // ABC</code></pre>
         </article>

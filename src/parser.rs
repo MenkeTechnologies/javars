@@ -3605,10 +3605,12 @@ impl Parser {
         let Tok::Ident(head) = at(j) else {
             return Ok(None);
         };
+        let head = head.clone();
         // A qualified name (`java.util.List`) keys on its simple name, which is
         // what every other javars type lookup uses.
         let mut name = head.clone();
         j += 1;
+        let qualified = matches!(at(j), Tok::Dot);
         while matches!(at(j), Tok::Dot) {
             let Tok::Ident(seg) = at(j + 1) else {
                 return Ok(None);
@@ -3670,13 +3672,26 @@ impl Parser {
             return Ok(None);
         }
         let line = self.toks[j].line;
-        let targs = match lt_at {
+        let mut targs = match lt_at {
             Some(p) if !name.ends_with("[]") => {
                 self.pos = p;
                 self.type_args()
             }
             _ => Vec::new(),
         };
+        // A cast to a type variable (`(T) o`, `(T[]) new Object[n]`) is a cast
+        // to its erasure, the unchecked cast `javac` warns about — never a
+        // check against a class that happens to share the variable's name.
+        // It erases as [`Parser::type_name`] erases a declaration: to
+        // `Object`, recording the variable itself as the bare form's one
+        // argument.
+        if !qualified && self.type_params.contains(&head) {
+            let dims = name[head.len()..].to_string();
+            if dims.is_empty() {
+                targs = vec![format!("#{head}")];
+            }
+            name = format!("Object{dims}");
+        }
         self.pos = j + 1;
         // JLS 15.16: a reference cast may also apply to a lambda, which gives
         // the lambda its target type (`(Runnable) () -> go()`, `(UnaryOperator<T>)

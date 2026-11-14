@@ -1042,6 +1042,13 @@ pub const REFERENCE: &[Entry] = &[
         "The lines, split on terminators rather than separators: a trailing newline ends the last line instead of starting an empty one, so `\"a\\\\n\"` is one line and `\"\"` is none. All of `\\\\n`, `\\\\r\\\\n` and a lone `\\\\r` terminate.",
         "System.out.println(\"a\\\\nb\\\\n\".lines().count());   // 2",
     ),
+    (
+        "stripIndent",
+        "String Methods",
+        "String stripIndent()",
+        "`String.java`'s algorithm: unless the text ends in a line terminator, the outdent is the least leading whitespace of a non-blank line (and of a blank last line); each line loses that much and all its trailing whitespace, and the lines are rejoined with `\\n`. A text ending in a terminator is not outdented and keeps one trailing `\\n`.",
+        "System.out.println(\"  ab  \".stripIndent() + \"|\");   // ab|",
+    ),
     // ── Static Library: the `(class, method, arity)` arms of `static_method` ──
     (
         "AtomicInteger",
@@ -1138,7 +1145,7 @@ pub const REFERENCE: &[Entry] = &[
         "Matcher",
         "Static Library",
         "boolean find()   |   find(int)   |   matches()   |   lookingAt()   |   String group([int | String])   |   int start([g])   |   int end([g])",
-        "The JDK's matcher state over one input: `find` resumes after the last match (one character on after an empty one), `matches`/`lookingAt` anchor at the whole input or its start, `group` answers `null` for a group that did not take part, and indices are UTF-16. `groupCount`, `reset([input])`, `replaceAll`/`replaceFirst`, `appendReplacement`/`appendTail`, `results()` and `toMatchResult()` are supported; with no current match the accessors throw `IllegalStateException: No match found`.",
+        "The JDK's matcher state over one input: `find` resumes after the last match (one character on after an empty one), `matches`/`lookingAt` anchor at the whole input or its start, `group` answers `null` for a group that did not take part, and indices are UTF-16. `groupCount`, `reset([input])`, `replaceAll`/`replaceFirst` (with a replacement string or a `Function<MatchResult, String>` whose answer is expanded per match), `appendReplacement`/`appendTail`, `results()` and `toMatchResult()` are supported; with no current match the accessors throw `IllegalStateException: No match found`.",
         "Matcher m = p.matcher(\"bob@site\");\nwhile (m.find()) System.out.println(m.group(2));",
     ),
     (
@@ -1599,7 +1606,7 @@ pub const REFERENCE: &[Entry] = &[
     (
         "Character.isDigit",
         "Static Library",
-        "boolean Character.isDigit(char c)   |   isLetter   |   isLetterOrDigit   |   isAlphabetic   |   isSpaceChar   |   isISOControl   |   isWhitespace   |   isUpperCase   |   isLowerCase",
+        "boolean Character.isDigit(char c)   |   isLetter   |   isLetterOrDigit   |   isAlphabetic   |   isSpaceChar   |   isISOControl   |   isWhitespace   |   isUpperCase   |   isLowerCase   |   isTitleCase",
         "Unicode general-category predicates, as Java defines them: `isDigit` is DECIMAL_DIGIT_NUMBER in every script (`'٣'` is a digit), `isLetter` excludes the `Other_Alphabetic` marks and letter numbers that `isAlphabetic` includes, `isSpaceChar` counts the no-break spaces that `isWhitespace` does not. A sweep of all 65,536 `char` values is byte-identical to openjdk 27.",
         "System.out.println(Character.isDigit('\\u0663') + \" \" + Character.isLetter('\\u0345'));   // true false",
     ),
@@ -2917,7 +2924,7 @@ System.out.println(big.test(2000000000L));   // true",
         "String::instanceMethod",
         "Method References",
         "Function f = String::toUpperCase;",
-        "An unbound reference to a `java.lang.String` method, taking the receiver as its first parameter. The no-argument ones (`length`, `isEmpty`, `isBlank`, `strip`/`stripLeading`/`stripTrailing`, `trim`, the case maps, `chars`, `codePoints`, `lines`, `intern`, `hashCode`) and the one-argument ones (`charAt`, `contains`, `startsWith`, `endsWith`, `matches`, `contentEquals`, `equals`, `equalsIgnoreCase`, `concat`, `repeat`, `compareTo`, `compareToIgnoreCase`) are modeled, as is the two-argument `replace`. `substring` and `indexOf` are excluded for the same arity-ambiguity reason.",
+        "An unbound reference to a `java.lang.String` method, taking the receiver as its first parameter. The no-argument ones (`length`, `isEmpty`, `isBlank`, `strip`/`stripLeading`/`stripTrailing`/`stripIndent`, `trim`, the case maps, `chars`, `codePoints`, `lines`, `intern`, `hashCode`) and the one-argument ones (`charAt`, `contains`, `startsWith`, `endsWith`, `matches`, `contentEquals`, `equals`, `equalsIgnoreCase`, `concat`, `repeat`, `compareTo`, `compareToIgnoreCase`) are modeled, as is the two-argument `replace`. `substring` and `indexOf` are excluded for the same arity-ambiguity reason.",
         "Function up = String::toUpperCase;\nSystem.out.println(up.apply(\"abc\"));   // ABC",
     ),
     (
