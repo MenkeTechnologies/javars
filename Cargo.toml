@@ -1,6 +1,6 @@
 [package]
 name = "javars"
-version = "0.1.14"
+version = "0.1.15"
 edition = "2021"
 # The fdlibm `Math.pow` port (src/host.rs) builds its coefficients with
 # `f64::from_bits` in `const` position, const-stable since 1.83, and the
@@ -62,7 +62,7 @@ path = "src/bin/gen_docs.rs"
 # block compiles to a cdylib whose exports are callable by name from Java
 # (src/rust_ffi.rs desugars the block; src/host.rs routes the `__rust_compile` /
 # by-name-call dispatch into `fusevm::ffi`).
-fusevm = { version = "0.26.10", features = ["jit", "jit-disk-cache", "aot", "ffi"] }
+fusevm = { version = "0.26.12", features = ["jit", "jit-disk-cache", "aot", "ffi"] }
 
 # `java.math.BigInteger` / `BigDecimal` arithmetic (src/jbig.rs).
 num-bigint = "0.4"
