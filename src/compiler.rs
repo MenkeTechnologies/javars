@@ -591,6 +591,10 @@ struct Compiler {
     /// parameters stay untyped; what the hint buys is the boxing conversion on
     /// the result, which is what turns a `char` body into a `Character`.
     lambda_ret_hint: Option<String>,
+    /// Set while a `super.m(…)` of a class extending a JDK collection is
+    /// lowered: the call names the collection's own member, so it must not
+    /// dispatch to an override (see [`Compiler::collection_override`]).
+    collection_nonvirtual: bool,
     /// The generic type a lambda literal is being assigned to, when the
     /// declaration names its type arguments (`Function<Integer, Integer>`) —
     /// what substitutes the `java.util.function` interface's erased `Object`
@@ -817,6 +821,7 @@ fn compile_with(prog: &Program, debug: bool) -> Result<Chunk, String> {
         lambda_counter: 0,
         lambda_target: None,
         lambda_ret_hint: None,
+        collection_nonvirtual: false,
         lambda_generic: None,
         pending_target_generic: None,
         method_access: {
@@ -3098,6 +3103,15 @@ impl Compiler {
             // A cast states the class outright, which is how `((Animal) x)`
             // reaches `Animal`'s methods and how `println((Dog) a)` finds the
             // `toString` override.
+            // A cast to a JDK collection names the collection, which is how a
+            // class extending one reaches the members it inherits from it
+            // ([`Compiler::as_jdk_collection`]).
+            Expr::Cast { ty, .. }
+                if !self.classes.contains_key(ty)
+                    && (is_concrete_collection(ty) || ty == "PriorityQueue") =>
+            {
+                None
+            }
             Expr::Cast { ty, expr, .. } => self
                 .classes
                 .contains_key(ty)
@@ -4252,6 +4266,13 @@ impl Compiler {
         let Some(sup) = self.classes.get(class).and_then(|ci| ci.superclass.clone()) else {
             return;
         };
+        if !self.classes.contains_key(&sup) && self.jdk_collection_base(class).is_some() {
+            // `new J()` takes no argument, so it cannot fail to compile.
+            if self.emit_collection_super(&sup, recv, &[], line).is_ok() {
+                self.b.emit(Op::Pop, line);
+            }
+            return;
+        }
         let Some(info) = self.classes.get(&sup) else {
             return;
         };
@@ -10288,6 +10309,18 @@ impl Compiler {
                 };
                 return self.expr(&qualified);
             }
+            // A member the user classes do not declare, on a class that extends
+            // a JDK collection, is the collection's own.
+            if self.resolve_instance_call(&rc, method, &arg_tys).is_none() {
+                if let Some(view) = self.as_jdk_collection(recv, &rc, line) {
+                    return self.expr(&Expr::MethodCall {
+                        recv: Box::new(view),
+                        method: method.to_string(),
+                        args: args.to_vec(),
+                        line,
+                    });
+                }
+            }
             let inherited = matches!(
                 (method, args.len()),
                 ("equals", 1) | ("toString", 0) | ("hashCode", 0)
@@ -10305,6 +10338,12 @@ impl Compiler {
             .as_deref()
             .and_then(collection_kind)
         {
+            // An override in a class extending a JDK collection makes the
+            // call virtual; the runtime-class chain picks the override and
+            // falls back to the collection for every other receiver.
+            if self.collection_override(method, args.len()) {
+                return self.emit_erased_call(recv, method, args, line);
+            }
             // `List` declares BOTH `remove(int)` and `remove(Object)`, and Java
             // picks between them from the argument's *static* type: an integral
             // primitive removes by index, anything else (a boxed `Integer`, a
@@ -10474,7 +10513,8 @@ impl Compiler {
                 | "Float"
                 | "String"
                 | "CharSequence"
-        ) && collection_kind(&tag).is_none();
+        ) && (collection_kind(&tag).is_none()
+            || self.collection_override(method, args.len()));
         let mut targets: Vec<(String, String)> = if erased {
             self.classes
                 .iter()
@@ -10848,6 +10888,30 @@ impl Compiler {
                 return Ok(());
             }
         }
+        // A class that extends a JDK collection inherits the collection's
+        // member, which runs on `this` as the collection it is. Its
+        // `toString` is the one member the host would otherwise route back to
+        // the override that is calling it.
+        if method == "toString"
+            && args.is_empty()
+            && self.jdk_collection_base(&this_class).is_some()
+        {
+            self.emit_this(line);
+            self.b
+                .emit(Op::CallBuiltin(crate::host::JCOLL_SUPER_STR, 1), line);
+            return Ok(());
+        }
+        if let Some(view) = self.as_jdk_collection(&Expr::This, &this_class, line) {
+            let saved = std::mem::replace(&mut self.collection_nonvirtual, true);
+            let r = self.expr(&Expr::MethodCall {
+                recv: Box::new(view),
+                method: method.to_string(),
+                args: args.to_vec(),
+                line,
+            });
+            self.collection_nonvirtual = saved;
+            return r;
+        }
         // No user class up the chain declares it, so Java resolves the call to
         // `java.lang.Object`'s own member. `Object` has no Java-level body here
         // (see `new_object_as`), and the host supplies exactly the three
@@ -10870,6 +10934,93 @@ impl Compiler {
             "javars: no superclass of `{this_class}` has a method `{method}` taking {} argument(s) (line {line})",
             args.len()
         ))
+    }
+
+    /// The JDK collection `class` extends, directly or through user
+    /// superclasses (`class Lru<K, V> extends LinkedHashMap<K, V>`). The
+    /// collection is a host object rather than a class with members, so such
+    /// an object *is* the collection at runtime (see [`crate::host::JCOLL_GRAFT`])
+    /// and every member the user classes do not declare is the collection's.
+    fn jdk_collection_base(&self, class: &str) -> Option<String> {
+        let mut cur = class.to_string();
+        for _ in 0..64 {
+            let sup = self.classes.get(&cur)?.superclass.clone()?;
+            if !self.classes.contains_key(&sup) {
+                return (is_concrete_collection(&sup) || sup == "PriorityQueue").then_some(sup);
+            }
+            cur = sup;
+        }
+        None
+    }
+
+    /// Whether a user class extending a JDK collection overrides the
+    /// collection's `method(argc)` — which makes a call through the
+    /// collection's static type (`List<String> l = new Bag(); l.add(…)`)
+    /// virtual, as it is on the JDK. Never inside a `super.m(…)`, which names
+    /// the collection's own member.
+    fn collection_override(&self, method: &str, argc: usize) -> bool {
+        !self.collection_nonvirtual
+            && self.classes.iter().any(|(name, ci)| {
+                !ci.is_interface
+                    && self.jdk_collection_base(name).is_some()
+                    && ci
+                        .methods
+                        .iter()
+                        .any(|m| m.name == method && m.param_tys.len() == argc && !m.is_abstract)
+            })
+    }
+
+    /// `recv` (of the user class `rc`) viewed as the JDK collection its class
+    /// extends — `((LinkedHashMap<K, V>) recv)`, with the type arguments the
+    /// `extends` clause binds from `recv`'s own — so an inherited call is
+    /// typed, boxed and dispatched exactly as one on the collection is. A type
+    /// variable nothing binds is erased to `Object`.
+    fn as_jdk_collection(&self, recv: &Expr, rc: &str, line: u32) -> Option<Expr> {
+        let base = self.jdk_collection_base(rc)?;
+        let own = self
+            .expr_java_type(recv)
+            .map(|t| crate::ast::generic_parts(&t).1)
+            .unwrap_or_default();
+        let targs = self
+            .supertype_args(rc, &own, &base, 0)
+            .unwrap_or_default()
+            .into_iter()
+            .map(|t| {
+                if t.contains('#') {
+                    "Object".to_string()
+                } else {
+                    t
+                }
+            })
+            .collect();
+        Some(Expr::Cast {
+            ty: base,
+            targs,
+            expr: Box::new(recv.clone()),
+            line,
+        })
+    }
+
+    /// `super(args)` — or the implicit `super()` — of a class whose superclass
+    /// is the JDK collection `base`: build the collection the constructor
+    /// names and make `this` that collection.
+    fn emit_collection_super(
+        &mut self,
+        base: &str,
+        recv: Recv<'_>,
+        args: &[Expr],
+        line: u32,
+    ) -> Result<(), String> {
+        self.emit_recv(recv, line);
+        self.expr(&Expr::NewObject {
+            class: base.to_string(),
+            args: args.to_vec(),
+            targs: Some(Vec::new()),
+            outer: None,
+            line,
+        })?;
+        self.emit_raising_builtin(crate::host::JCOLL_GRAFT, 2, line);
+        Ok(())
     }
 
     /// Emit `recv.field` read given the receiver value is already on the stack:
@@ -11122,16 +11273,34 @@ impl Compiler {
         // order is a property of the object, so only a literal flag is modeled.
         if !self.classes.contains_key(class) && class == "LinkedHashMap" && args.len() == 3 {
             let kind = match &args[2] {
-                Expr::Bool(true) => "LinkedHashMap$access",
-                Expr::Bool(false) => "LinkedHashMap",
-                _ => {
-                    return Err(format!(
-                        "javars: `new LinkedHashMap<>(…, accessOrder)` needs a `true`/`false` literal for `accessOrder` (line {line})"
-                    ))
-                }
+                Expr::Bool(true) => Some("LinkedHashMap$access"),
+                Expr::Bool(false) => Some("LinkedHashMap"),
+                _ => None,
             };
-            let kind_c = self.b.add_constant(Value::str(kind.to_string()));
-            self.b.emit(Op::LoadConst(kind_c), line);
+            match kind {
+                Some(kind) => {
+                    let kind_c = self.b.add_constant(Value::str(kind.to_string()));
+                    self.b.emit(Op::LoadConst(kind_c), line);
+                }
+                // A flag known only at run time — the constructor parameter an
+                // anonymous subclass forwards to `super(…)` — picks the shape
+                // there.
+                None => {
+                    self.expr_unboxed(&args[2])?;
+                    let plain = self.b.emit(Op::JumpIfFalse(0), line);
+                    let access_c = self
+                        .b
+                        .add_constant(Value::str("LinkedHashMap$access".to_string()));
+                    self.b.emit(Op::LoadConst(access_c), line);
+                    let end = self.b.emit(Op::Jump(0), line);
+                    let at = self.b.current_pos();
+                    self.b.patch_jump(plain, at);
+                    let plain_c = self.b.add_constant(Value::str("LinkedHashMap".to_string()));
+                    self.b.emit(Op::LoadConst(plain_c), line);
+                    let at = self.b.current_pos();
+                    self.b.patch_jump(end, at);
+                }
+            }
             self.b.emit(Op::LoadUndef, line);
             self.emit_raising_builtin(crate::host::JCOLL_NEW, 2, line);
             return Ok(());
@@ -11640,6 +11809,11 @@ impl Compiler {
                     .get(&this_class)
                     .and_then(|ci| ci.superclass.clone())
                 {
+                    if !self.classes.contains_key(&sup)
+                        && self.jdk_collection_base(&this_class).as_deref() == Some(sup.as_str())
+                    {
+                        return self.emit_collection_super(&sup, Recv::This, args, line);
+                    }
                     let this0 = Expr::Var(OUTER_THIS.to_string());
                     let args = self.with_captures(&sup, args, Some(&this0));
                     let args: &[Expr] = &args;
@@ -11750,6 +11924,18 @@ impl Compiler {
                 (name, args.len()),
                 ("getClass", 0) | ("toString", 0) | ("equals", 1)
             ) {
+                return self.expr(&Expr::MethodCall {
+                    recv: Box::new(Expr::This),
+                    method: name.to_string(),
+                    args: args.to_vec(),
+                    line,
+                });
+            }
+            // An inherited member of the JDK collection the class extends is an
+            // implicit `this.name(args)` too.
+            if self.jdk_collection_base(&this_class).is_some()
+                && self.outer_method_recv(name).is_none()
+            {
                 return self.expr(&Expr::MethodCall {
                     recv: Box::new(Expr::This),
                     method: name.to_string(),

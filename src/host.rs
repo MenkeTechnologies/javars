@@ -438,6 +438,21 @@ pub const JCLINIT_ENTER: u16 = 762;
 /// `[binaryName]`; `argc == 1`; answers whether the initialization failed.
 pub const JCLINIT_EXIT: u16 = 763;
 
+/// The `super(…)` call of a user class that extends a JDK collection
+/// (`class Lru<K, V> extends LinkedHashMap<K, V>`). Stack `[this, coll]`
+/// (`coll` on top); `argc == 2`. `coll` is the collection the superclass
+/// constructor built from the `super` arguments; its heap slot is moved into
+/// `this`, so the object *is* that collection from then on, and the
+/// instance's class and the fields seeded so far move to [`USER_COLLS`].
+/// Answers `null`.
+pub const JCOLL_GRAFT: u16 = 764;
+
+/// `super.toString()` in a user class that extends a JDK collection: the
+/// collection's own rendering (`AbstractCollection.toString`/
+/// `AbstractMap.toString`), which a `toString` override that calls it must not
+/// re-enter. Stack `[this]`; `argc == 1`. Answers the `String`.
+pub const JCOLL_SUPER_STR: u16 = 765;
+
 /// `Comparable.compareTo` on a receiver that is not a user class instance.
 /// Stack `[recv, arg, tag]` (`tag` on top); `argc == 3`.
 ///
@@ -2672,6 +2687,8 @@ pub fn heap_reset() {
     INTERNED.with(|i| i.borrow_mut().clear());
     SUPERS.with(|s| s.borrow_mut().clear());
     SORT_CMP.with(|s| s.borrow_mut().clear());
+    USER_COLLS.with(|u| u.borrow_mut().clear());
+    EVICTING.with(|e| e.set(false));
     EXIT_CODE.with(|c| c.set(None));
     STDIN_HANDLE.with(|s| s.set(None));
     STD_WRITERS.with(|s| s.set([None, None]));
@@ -3150,6 +3167,8 @@ pub fn install(vm: &mut VM) {
     vm.register_builtin(JCLASS_NAME, b_class_name);
     vm.register_builtin(JCLINIT_ENTER, b_clinit_enter);
     vm.register_builtin(JCLINIT_EXIT, b_clinit_exit);
+    vm.register_builtin(JCOLL_GRAFT, b_coll_graft);
+    vm.register_builtin(JCOLL_SUPER_STR, b_coll_super_str);
 }
 
 /// `main`'s `String[] args` — a fresh array of the program arguments.
@@ -3393,7 +3412,7 @@ fn b_classof(vm: &mut VM, argc: u8) -> Value {
                 // A lambda's "class" is the sentinel the dispatch chain tests,
                 // so a functional-interface call routes to the closure body.
                 Some(HostObj::Closure { .. }) => Value::str(LAMBDA_CLASS),
-                _ => Value::str(""),
+                _ => Value::str(user_coll_class(&Value::Obj(*id)).unwrap_or_default()),
             }
         }),
         _ => Value::str(""),
@@ -7338,7 +7357,7 @@ fn array_store_fault(arr: &Value, val: &Value) -> Option<Fault> {
     let decidable = elem.ends_with("[]")
         || is_checkable_cast_target(elem)
         || SUPERS.with(|s| s.borrow().contains_key(elem));
-    let runtime = value_class(val)?;
+    let runtime = user_coll_class(val).or_else(|| value_class(val))?;
     if !decidable || cast_allowed(&runtime, elem, val) {
         return None;
     }
@@ -7535,6 +7554,167 @@ fn b_array_set(vm: &mut VM, argc: u8) -> Value {
     }
 }
 
+/// The user half of an object whose class extends a JDK collection: the
+/// collection itself is the object's heap slot, so the class and the declared
+/// fields ride here, keyed by the same handle.
+struct UserColl {
+    class: String,
+    fields: HashMap<String, Value>,
+}
+
+thread_local! {
+    /// Objects of a user class that extends a JDK collection, by heap handle;
+    /// see [`JCOLL_GRAFT`]. Cleared with the heap.
+    static USER_COLLS: RefCell<HashMap<u32, UserColl>> = RefCell::new(HashMap::new());
+    /// Set while a hooked insertion runs (see [`evicting_insert`]), so the
+    /// `put`s a `merge` or `compute` makes internally do not consult
+    /// `removeEldestEntry` a second time for the one mapping they add.
+    static EVICTING: Cell<bool> = const { Cell::new(false) };
+}
+
+/// The user class of an object whose class extends a JDK collection.
+fn user_coll_class(v: &Value) -> Option<String> {
+    let Value::Obj(id) = v else {
+        return None;
+    };
+    USER_COLLS.with(|u| u.borrow().get(id).map(|c| c.class.clone()))
+}
+
+/// [`JCOLL_GRAFT`] — make `this` the collection its superclass constructor
+/// built. The two heap slots trade places (the dead one keeps the field-only
+/// instance nothing refers to any more), along with the per-handle tables a
+/// freshly constructed collection can own: its comparator, and the markers
+/// that give an `ArrayDeque`, a `LinkedList`, a `Vector` or a `Stack` its class.
+fn b_coll_graft(vm: &mut VM, argc: u8) -> Value {
+    let [this, coll] = pop_fixed::<2>(vm, argc);
+    let (Value::Obj(t), Value::Obj(c)) = (this, coll) else {
+        return raise(
+            vm,
+            Fault::internal("javars: `super(…)` of a collection needs both objects"),
+        );
+    };
+    let user = HEAP.with(|h| {
+        let mut h = h.borrow_mut();
+        let (t, c) = (t as usize, c as usize);
+        if !matches!(h.get(t), Some(HostObj::Instance { .. })) || c >= h.len() {
+            return None;
+        }
+        h.swap(t, c);
+        match &mut h[c] {
+            HostObj::Instance { class, fields } => Some(UserColl {
+                class: std::mem::take(class),
+                fields: std::mem::take(fields),
+            }),
+            _ => None,
+        }
+    });
+    let Some(user) = user else {
+        return raise(
+            vm,
+            Fault::internal("javars: `super(…)` of a collection on a non-instance"),
+        );
+    };
+    SORT_CMP.with(|s| {
+        let mut s = s.borrow_mut();
+        if let Some(cmp) = s.remove(&c) {
+            s.insert(t, cmp);
+        }
+    });
+    let rekey_set = |set: &RefCell<std::collections::HashSet<u32>>| {
+        let mut set = set.borrow_mut();
+        if set.remove(&c) {
+            set.insert(t);
+        }
+    };
+    ARRAY_DEQUES.with(rekey_set);
+    LINKED_LISTS.with(rekey_set);
+    VECTORS.with(|v| {
+        let mut v = v.borrow_mut();
+        if let Some(x) = v.remove(&c) {
+            v.insert(t, x);
+        }
+    });
+    VIEW_CLASSES.with(|m| m.borrow_mut().insert(t, qualified_or_binary(&user.class)));
+    USER_COLLS.with(|u| u.borrow_mut().insert(t, user));
+    Value::Undef
+}
+
+/// [`JCOLL_SUPER_STR`].
+fn b_coll_super_str(vm: &mut VM, argc: u8) -> Value {
+    let [this] = pop_fixed::<1>(vm, argc);
+    match this {
+        Value::Obj(id) => Value::str(own_str_vm(vm, id)),
+        other => Value::str(java_str(&other)),
+    }
+}
+
+/// The class whose `removeEldestEntry` an insertion into `recv` has to consult:
+/// `LinkedHashMap.afterNodeInsertion` calls it after every `put`,
+/// `putIfAbsent`, `computeIfAbsent`, `compute` and `merge` that adds a mapping
+/// (`putAll` and the copy constructor arrive here as one `put` per entry).
+/// Only a `LinkedHashMap` calls it — `HashMap`'s hook is empty and `TreeMap`
+/// has none — so a user class that declares it over any other map is never
+/// asked.
+fn evicting_class(vm: &VM, recv: &Value, method: &str) -> Option<(String, usize)> {
+    if !matches!(
+        method,
+        "put" | "putIfAbsent" | "computeIfAbsent" | "compute" | "merge"
+    ) || EVICTING.with(|e| e.get())
+    {
+        return None;
+    }
+    let class = user_coll_class(recv)?;
+    let Value::Obj(id) = recv else {
+        return None;
+    };
+    let linked = HEAP.with(|h| {
+        matches!(
+            h.borrow().get(*id as usize),
+            Some(HostObj::Map {
+                order: Order::Insertion | Order::Access,
+                ..
+            })
+        )
+    });
+    if !linked {
+        return None;
+    }
+    match method_entry(vm, &class, "removeEldestEntry") {
+        Some((entry, 1)) => Some((class, entry)),
+        _ => None,
+    }
+}
+
+/// Run an insertion on a `LinkedHashMap` subclass that declares
+/// `removeEldestEntry`, then — when it added a mapping — ask the override
+/// about the eldest entry and remove that entry's key on `true`, exactly as
+/// `afterNodeInsertion` does.
+fn evicting_insert(vm: &mut VM, recv: &Value, entry: usize, method: &str, args: &[Value]) -> Value {
+    let size = |recv: &Value| map_entries(recv).map_or(0, |e| e.len());
+    let before = size(recv);
+    EVICTING.with(|e| e.set(true));
+    let out = coll_method(vm, recv, method, args);
+    EVICTING.with(|e| e.set(false));
+    if pending() || size(recv) <= before {
+        return out;
+    }
+    let Value::Obj(id) = recv else {
+        return out;
+    };
+    let Some((key, value)) = map_entries(recv).and_then(|e| e.into_iter().next()) else {
+        return out;
+    };
+    let eldest = entry_for(*id, key.clone(), value);
+    let stack_base = vm.stack.len();
+    vm.stack.push(recv.clone());
+    vm.stack.push(eldest);
+    let remove = run_sub(vm, entry, stack_base);
+    if !pending() && remove.is_truthy() {
+        coll_method(vm, recv, "remove", std::slice::from_ref(&key));
+    }
+    out
+}
+
 /// `new C(...)` — allocate an instance with an empty field map (stack
 /// `[className]`). The compiler emits field defaults/initializers and the
 /// constructor call after this.
@@ -7585,7 +7765,12 @@ fn b_field_get(vm: &mut VM, argc: u8) -> Value {
             Some(HostObj::Instance { fields, .. }) => {
                 Ok(fields.get(name).cloned().unwrap_or(Value::Undef))
             }
-            _ => Err(Fault::internal(format!("javars: no field `{name}`"))),
+            _ => USER_COLLS.with(|u| {
+                u.borrow()
+                    .get(&id)
+                    .map(|c| c.fields.get(name).cloned().unwrap_or(Value::Undef))
+                    .ok_or_else(|| Fault::internal(format!("javars: no field `{name}`")))
+            }),
         }
     });
     match got {
@@ -7630,7 +7815,13 @@ fn b_field_set(vm: &mut VM, argc: u8) -> Value {
                 }
                 true
             }
-            _ => false,
+            _ => USER_COLLS.with(|u| match u.borrow_mut().get_mut(&id) {
+                Some(c) => {
+                    c.fields.insert(name.to_string(), val.clone());
+                    true
+                }
+                None => false,
+            }),
         }
     });
     if ok {
@@ -7822,6 +8013,11 @@ fn value_class(v: &Value) -> Option<String> {
 /// looked. `null` is an instance of nothing, including `Object`; and every
 /// non-null reference *is* an `Object`, whatever javars models it as.
 fn is_instance_of(v: &Value, target: &str) -> bool {
+    // A user class extending a JDK collection answers for its own class and,
+    // through it, for the collection's.
+    if let Some(class) = user_coll_class(v) {
+        return target == "Object" || is_subclass_of(&class, target);
+    }
     let Some(class) = value_class(v) else {
         // `null` is an instance of nothing. A lambda is at least an `Object`;
         // the functional interface it was converted to is answered by
@@ -8076,6 +8272,9 @@ fn navigate(vm: &mut VM, recv: &Value, method: &str, args: &[Value]) -> Option<V
 /// `keySet()`/`entrySet()`/`values()` is carried back to the map — see
 /// [`write_through`].
 fn coll_method(vm: &mut VM, recv: &Value, method: &str, args: &[Value]) -> Value {
+    if let Some((_, entry)) = evicting_class(vm, recv, method) {
+        return evicting_insert(vm, recv, entry, method, args);
+    }
     if let Some((base, mapped)) = reversed_set_or_map_write(recv, method) {
         return coll_method(vm, &Value::Obj(base), mapped, args);
     }
@@ -22273,6 +22472,19 @@ enum RenderShape {
 /// run the override or recurse into the elements.
 fn obj_str_vm(vm: &mut VM, id: u32) -> String {
     sync_view(id);
+    // A user class extending a JDK collection renders through its own
+    // `toString()` when it declares one, and as the collection otherwise.
+    if let Some(entry) =
+        user_coll_class(&Value::Obj(id)).and_then(|class| tostring_entry(vm, &class))
+    {
+        return run_tostring(vm, entry, id);
+    }
+    own_str_vm(vm, id)
+}
+
+/// [`obj_str_vm`] without the override of a class extending a JDK collection:
+/// the collection's own rendering, which `super.toString()` names.
+fn own_str_vm(vm: &mut VM, id: u32) -> String {
     let shape = HEAP.with(|h| {
         let h = h.borrow();
         match h.get(id as usize) {
@@ -23200,7 +23412,7 @@ fn b_checkcast(vm: &mut VM, argc: u8) -> Value {
     // functional interface it was converted to; its class is a hidden one
     // (`T$$Lambda/0x…`) whose address javars has no counterpart for, so the
     // message names it up to the address.
-    let Some(runtime) = value_class(&value) else {
+    let Some(runtime) = user_coll_class(&value).or_else(|| value_class(&value)) else {
         if let Some((iface, encloser)) = lambda_iface(vm, &value) {
             if !lambda_is(&iface, &target) {
                 let to = binary_name(&target, &Value::Undef).unwrap_or(target);
