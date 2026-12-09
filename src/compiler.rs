@@ -9947,7 +9947,7 @@ impl Compiler {
                     // its comparators — so a `char` body boxes to `Character`
                     // as `groupingBy(s -> s.charAt(0))` does on the JDK.
                     if class == "Collectors"
-                        && matches!(a, Expr::Lambda { .. })
+                        && matches!(a, Expr::Lambda { .. } | Expr::MethodRef { .. })
                         && !matches!(
                             method,
                             "partitioningBy"
