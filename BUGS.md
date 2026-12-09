@@ -298,8 +298,9 @@ at the bottom, and are summarized in the section right after this one.
   its body reads and, in an instance context, the enclosing instance. Fields
   declared in an interface are the implicit `static final` constants JLS 9.3
   makes them (`G.P`, a bare `P` in the interface and in every implementor).
-  An anonymous subclass of a JDK class javars does not model as a class
-  (`new HashMap<>() {{ put(…); }}`) is refused, as a named subclass of one is.
+  An anonymous subclass of a JDK collection is lifted the same way, as a
+  named subclass of one is (see the collection-subclass entry below); one of
+  any other JDK class javars does not model as a class is refused.
 - **Nested types named through their enclosers.** `new Outer.Nested()` and
   `Outer.Nested.aStatic()` parse. javars flattens nested types into one
   namespace keyed by the simple name, so a type qualifier names the same class
@@ -1535,18 +1536,25 @@ would reject the sibling-block form that Java accepts, which is the worse error.
 - **`Enum.valueOf` on a `Class` value** is refused (`cannot find symbol:
   Enum`). `Enum.valueOf(Color.class, name)` with the class literal written out
   is modeled, as `Color.valueOf(name)` is.
-- **A user class cannot extend a JDK collection.** `class Lru<K, V> extends
-  LinkedHashMap<K, V> { protected boolean removeEldestEntry(…) { … } }` — the
-  usual LRU cache — and `class Stack2 extends ArrayList<Integer>` are refused
-  at the first call that would reach the inherited method (``class `Lru` has no
-  method `size` ``). The collection shapes are host objects, not classes with
-  members a subclass can inherit or override, so there is nothing for `super`
-  to name. The access-ordered `new LinkedHashMap<>(cap, load, true)` itself is
-  modeled (a read or overwrite moves the entry to the end); only the flag's
-  literal `true`/`false` is accepted. The one anonymous subclass that is
-  modeled is the "double brace" initializer (`new ArrayList<>() {{ add(1);
-  }}`), lowered to the collection it fills, and its `getClass()` names the
-  anonymous class (`T$1`) as Java's does.
+- ~~**A user class cannot extend a JDK collection.**~~ — fixed. `class Lru<K, V>
+  extends LinkedHashMap<K, V> { protected boolean removeEldestEntry(…) { … } }`
+  — the usual LRU cache — `class Stack2 extends ArrayList<Integer>`, a subclass
+  of such a subclass, and an anonymous `new LinkedHashMap<>(16, 0.75f, true)
+  { … }` run. The collection shapes are host objects rather than classes, so
+  the superclass constructor (`super(…)`, explicit or implicit) builds the
+  collection and the object's heap slot becomes it (`JCOLL_GRAFT`); the class
+  and its fields ride in a side table keyed by the same handle. A member the
+  user classes do not declare is the collection's (qualified, unqualified, or
+  `super.m(…)`); `getClass`, `instanceof` and casts answer the user class; a
+  `toString` override renders the object wherever it is printed; and an
+  override is dispatched virtually even through a `List`/`Map` static type.
+  `removeEldestEntry` is consulted after every insertion that adds a mapping
+  to a `LinkedHashMap` subclass, as `afterNodeInsertion` does. The access-order
+  flag of `new LinkedHashMap<>(cap, load, accessOrder)` may be any `boolean`,
+  not only a literal. The "double brace" initializer (`new ArrayList<>() {{
+  add(1); }}`) keeps its own lowering to the collection it fills, and its
+  `getClass()` names the anonymous class (`T$1`) as Java's does. Measured on
+  `openjdk 27.0.1.1`.
 - **Whole library areas that are not modeled are refused by name**, never run
   with a guessed meaning: `java.time`,
   threads and executors (`Thread`, `Executors`, `ConcurrentHashMap`), `UUID`,

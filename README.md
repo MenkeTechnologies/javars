@@ -469,7 +469,13 @@ Implemented and checked against the reference `java`:
   two-element `List.of` raises `IndexOutOfBoundsException` with Java's other
   wording (`Index: 5 Size: 2`). They are heap objects like arrays, so
   reference semantics hold; the enhanced `for` iterates them; `sort` and
-  `forEach` take a lambda. A sort is a stable merge sort driven by the
+  `forEach` take a lambda. A user class may extend one (`class Lru<K, V> extends
+  LinkedHashMap<K, V>` with a `removeEldestEntry` override, `class Stack2
+  extends ArrayList<Integer>`, an anonymous `new LinkedHashMap<>(16, 0.75f,
+  true) { … }`): the object *is* the collection, a member the class does not
+  declare is the collection's, an override is called virtually even through a
+  `List`/`Map` static type, and `super.m(…)` reaches the collection's own
+  member. A sort is a stable merge sort driven by the
   comparator; naming none (`Collections.sort(l)`, `l.sort(null)`) orders by the
   element's own `compareTo`, and `Comparator.naturalOrder`/`reverseOrder`/
   `comparing` build that comparator explicitly. `Arrays.sort` takes the same comparator,
