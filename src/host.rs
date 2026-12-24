@@ -446,7 +446,7 @@ pub const JCLINIT_EXIT: u16 = 763;
 /// (`coll` on top); `argc == 2`. `coll` is the collection the superclass
 /// constructor built from the `super` arguments; its heap slot is moved into
 /// `this`, so the object *is* that collection from then on, and the
-/// instance's class and the fields seeded so far move to [`USER_COLLS`].
+/// instance's class and the fields seeded so far move to `USER_COLLS`.
 /// Answers `null`.
 pub const JCOLL_GRAFT: u16 = 764;
 

@@ -2,11 +2,11 @@
 //! the parser reads them, so that everything downstream sees the long form:
 //!
 //! * `import static java.lang.Math.*;` — a bare `max(a, b)` or `PI` becomes
-//!   `Math.max(a, b)`, `Math.PI` ([`static_imports`]);
+//!   `Math.max(a, b)`, `Math.PI` (`static_imports`);
 //! * a compact source file (JLS 7.3), whose methods stand outside any class, is
-//!   wrapped in the class `java` would supply ([`compact_source`]);
+//!   wrapped in the class `java` would supply (`compact_source`);
 //! * a `main` that is an instance method (JLS 12.1.4) gets the `static` one
-//!   that creates the object and calls it ([`instance_main`]).
+//!   that creates the object and calls it (`instance_main`).
 
 use crate::jdk_statics::JDK_STATICS;
 use crate::lexer::{Tok, Token};

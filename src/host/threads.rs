@@ -9,13 +9,13 @@
 //!
 //! What the threads share is what Java's share. The heap is the OS thread's;
 //! statics live in the VM's globals, so the globals travel with whichever
-//! coroutine is running ([`Suspended`]).
+//! coroutine is running (`Suspended`).
 //!
-//! A thread gives way where a Java thread would block ([`park`]) — a contended
+//! A thread gives way where a Java thread would block (`park`) — a contended
 //! monitor, `join`, `sleep`, a lock or queue of `java.util.concurrent`, all of
 //! which wait by re-testing their condition each time they are resumed — and,
 //! in a loop that may be waiting for another thread to change a field, when its
-//! time slice is used up ([`tick`]). The main thread is not a coroutine: when
+//! time slice is used up (`tick`). The main thread is not a coroutine: when
 //! *it* parks it resumes each of the others once.
 
 use super::{invoke_closure, Fault, EXIT_CODE, FFI_ERROR, PENDING};
