@@ -1556,9 +1556,8 @@ would reject the sibling-block form that Java accepts, which is the worse error.
   `getClass()` names the anonymous class (`T$1`) as Java's does. Measured on
   `openjdk 27.0.1.1`.
 - **Whole library areas that are not modeled are refused by name**, never run
-  with a guessed meaning: byte streams (`FileInputStream`, `DataOutputStream`,
-  `ByteArrayOutputStream`), `Calendar`, `ProcessBuilder`, `java.net`, and
-  reflection beyond `Class`'s own description of a type. Each is
+  with a guessed meaning: object serialization, `Calendar`, `ProcessBuilder`,
+  `java.net`, and reflection beyond `Class`'s own description of a type. Each is
   ``javars: unknown class `X` `` or ``cannot find symbol: `X` `` at the first
   use, so a program that needs one fails at compile time rather than printing a
   wrong answer.
@@ -1574,6 +1573,10 @@ would reject the sibling-block form that Java accepts, which is the worse error.
   statically imported name is taken as hidden throughout the unit by any
   declaration of that name in it, not only within that declaration's scope; a
   use outside that scope is then a compile error.
+- **A text writer over a user-written `OutputStream`** works when the stream
+  extends or wraps one over a file, an array or the console, and otherwise
+  raises `UnsupportedOperationException`: the host's writers cannot call back
+  into the program.
 - **No stack traces are kept.** `Throwable.getStackTrace`, `Thread.getStackTrace`
   and `printStackTrace(PrintWriter)` are refused by name; `printStackTrace()`
   writes the exceptions to standard error without their `at` lines.
@@ -1822,9 +1825,9 @@ would reject the sibling-block form that Java accepts, which is the worse error.
   `unsignedMultiplyExact`/`unsignedPowExact` pair are on the same footing: a
   call is a compile error naming the method. `System` carries its three
   streams and `exit`, `arraycopy`, `currentTimeMillis`, `nanoTime`,
-  `lineSeparator`, `getProperty`, `getenv` and `identityHashCode`; any other
-  member call (`setOut`) stops the program with
-  ``javars: unsupported static method `System.setOut` with 1 argument(s)``
+  `lineSeparator`, `getProperty`, `getenv`, `identityHashCode`, `setOut` and
+  `setErr`; any other member call (`setIn`) stops the program with
+  ``javars: unsupported static method `System.setIn` with 1 argument(s)``
   when it is reached, and any other field is refused at parse time. A `Scanner` reads in the root locale only, as every
   other javars formatter does, and takes no custom delimiter
   (`useDelimiter`), radix, `findInLine`, or pattern argument.

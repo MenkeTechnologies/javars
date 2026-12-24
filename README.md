@@ -518,7 +518,9 @@ Implemented and checked against the reference `java`:
   adjusters, `Clock`, and `DateTimeFormatter` patterns, printing and parsing,
   with the JDK's exception messages.
 - **Files** — `File`, `Path`, `Files` (read, write, walk, copy, move, delete),
-  `FileReader`/`FileWriter`, and a `Scanner` or `PrintWriter` over a file.
+  `FileReader`/`FileWriter`, a `Scanner` or `PrintWriter` over a file, and the
+  byte streams over files, arrays and the console (`FileInputStream`,
+  `ByteArrayOutputStream`, `DataInputStream`, …), which programs may subclass.
 - **Utilities** — `UUID`, `Base64`, `HexFormat`, `Properties`, `Date`,
   `MessageDigest` (MD5 and the SHA family), `DecimalFormat`, `NumberFormat`,
   `MessageFormat`, `SimpleDateFormat`, and `Class` objects that answer for their

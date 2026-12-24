@@ -70,6 +70,13 @@ programs! {
     event_bus_and_cache => 0;
     /// `import module java.base;` makes every package visible.
     module_import => 0;
+    /// `System.setOut` into a `ByteArrayOutputStream`, and writers over one.
+    output_capture => 0;
+    /// Subclassed, buffered, marked, file and `Data` streams, and their errors.
+    byte_streams => 0;
+    /// Text and data streams over the console beside in-memory ones.
+    console_streams => 0;
+    binary_files => 0;
     /// Methods, fields and types outside any class, `void main`, and `IO`.
     compact_source_file => 0;
     instance_main => 0;

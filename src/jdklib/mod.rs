@@ -32,6 +32,7 @@ const FILES: &[&str] = &[
     include_str!("concurrent.java"),
     include_str!("time.java"),
     include_str!("files.java"),
+    include_str!("streams.java"),
     include_str!("util.java"),
     include_str!("text.java"),
 ];
@@ -51,6 +52,29 @@ const QUALIFIED: &[(&str, &str, &str)] = &[("Thread", "State", "ThreadState$")];
 /// Host types whose constructors open a file (`new FileReader(name)`), which
 /// the compiler sends through `IO$`: naming one needs that declaration.
 const OPENERS: &[&str] = &["FileReader", "FileWriter", "PrintWriter", "PrintStream"];
+
+/// The byte-stream classes the host also models, over the console alone. A
+/// program that names only these keeps the host's; one that names any other
+/// stream of `streams.java`, or extends one of these, gets the library's.
+const CONSOLE_STREAMS: &[&str] = &[
+    "InputStream",
+    "OutputStream",
+    "BufferedInputStream",
+    "BufferedOutputStream",
+    "FilterInputStream",
+    "FilterOutputStream",
+];
+
+/// The names that call for the library's byte streams.
+const BYTE_STREAMS: &[&str] = &[
+    "ByteArrayInputStream",
+    "ByteArrayOutputStream",
+    "FileInputStream",
+    "FileOutputStream",
+    "DataInputStream",
+    "DataOutputStream",
+    "Streams$",
+];
 
 /// One top-level declaration of the library.
 struct Decl {
@@ -141,6 +165,9 @@ pub struct Imports {
     whole: HashSet<String>,
     /// `import module java.base;`, which exports every package here.
     module: bool,
+    /// Whether the unit needs the library's byte streams (see
+    /// [`CONSOLE_STREAMS`]).
+    byte_streams: bool,
 }
 
 impl Imports {
@@ -149,7 +176,15 @@ impl Imports {
             paths: HashSet::new(),
             whole: HashSet::new(),
             module: false,
+            byte_streams: false,
         };
+        out.byte_streams = toks.windows(2).any(|w| match (&w[0].kind, &w[1].kind) {
+            (Tok::Ident(kw), Tok::Ident(n)) if kw == "extends" => {
+                CONSOLE_STREAMS.contains(&n.as_str())
+            }
+            (Tok::Ident(n), _) => BYTE_STREAMS.contains(&n.as_str()),
+            _ => false,
+        });
         let mut path = String::new();
         for w in toks.windows(2) {
             match (&w[0].kind, &w[1].kind) {
@@ -176,6 +211,9 @@ impl Imports {
     }
 
     fn see(&self, d: &Decl) -> bool {
+        if CONSOLE_STREAMS.contains(&d.name) && !self.byte_streams {
+            return false;
+        }
         // `Name$` is reached by the parser's own rewrites, not by the user.
         if d.package == "java.lang" || d.name.ends_with('$') || self.module {
             return true;
@@ -201,6 +239,13 @@ pub fn closure<'a>(
     let find = |n: &str| decls().iter().position(|d| d.name == n);
     let mut work: Vec<usize> = Vec::new();
     let mut seen: HashSet<usize> = HashSet::new();
+    if imports.byte_streams {
+        work.extend(
+            ["Streams$", "StdIn$", "StdOut$"]
+                .iter()
+                .filter_map(|n| find(n)),
+        );
+    }
     for n in idents {
         if !declared.contains(n) {
             work.extend(find(n).filter(|&i| imports.see(&decls()[i])));

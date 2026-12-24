@@ -9838,6 +9838,28 @@ impl Compiler {
             };
             return self.method_call(recv, "#printf", &[text], line);
         }
+        // `System.in` beside the library's byte streams is one of them.
+        if method == "#in" && self.classes.contains_key("StdIn$") {
+            return self.expr(&Expr::Field {
+                recv: Box::new(Expr::Var("StdIn$".to_string())),
+                name: "ONLY".to_string(),
+            });
+        }
+        // `Properties.load`/`store` read and write text; a byte stream is
+        // joined to them here.
+        if let ("load" | "store", Some(first)) = (method, args.first()) {
+            if self.expr_java_type(recv).as_deref() == Some("Properties") {
+                let (base, join) = match method {
+                    "load" => ("InputStream", "reader"),
+                    _ => ("OutputStream", "writer"),
+                };
+                if self.is_byte_stream(first, base) {
+                    let mut args = args.to_vec();
+                    args[0] = Self::stream_join(join, vec![first.clone()], line);
+                    return self.method_call(recv, method, &args, line);
+                }
+            }
+        }
         // A leading `Locale` constant — `String.format(Locale.US, …)`,
         // `s.toUpperCase(Locale.ROOT)` — names one of the locales javars's
         // root-locale formatting already matches (see `wrapper_constant`), so
@@ -11304,6 +11326,9 @@ impl Compiler {
     /// it: `new FileWriter(f, true)` is `IO$.writer(f, true)`, and `new
     /// Scanner(file)` a scanner over `IO$.scanned(file)`.
     fn file_constructor(&self, class: &str, args: &[Expr], line: u32) -> Option<Expr> {
+        if let Some(e) = self.stream_constructor(class, args, line) {
+            return Some(e);
+        }
         if self.classes.contains_key(class) || !self.classes.contains_key("IO$") {
             return None;
         }
@@ -11336,6 +11361,67 @@ impl Compiler {
             "PrintWriter" | "PrintStream" if names_file || ty.as_deref() == Some("String") => Some(
                 wrapped(call("writer", vec![first.clone(), Expr::Bool(false)])),
             ),
+            _ => None,
+        }
+    }
+
+    /// Whether `e` is one of the library's byte streams under `base`
+    /// (`InputStream` or `OutputStream`).
+    fn is_byte_stream(&self, e: &Expr, base: &str) -> bool {
+        self.classes.contains_key("Streams$")
+            && self
+                .expr_java_type(e)
+                .is_some_and(|t| self.classes.contains_key(&t) && self.is_subclass(&t, base))
+    }
+
+    /// `Streams$.method(args)`, the join between a byte stream of the library
+    /// and a reader or writer of the host.
+    fn stream_join(method: &str, args: Vec<Expr>, line: u32) -> Expr {
+        Expr::MethodCall {
+            recv: Box::new(Expr::Var("Streams$".to_string())),
+            method: method.to_string(),
+            args,
+            line,
+        }
+    }
+
+    /// A constructor that puts a host reader or writer over a byte stream of
+    /// the library (`new Scanner(in)`, `new PrintStream(bytes)`), or a stream
+    /// of the library over the console (`new DataOutputStream(System.out)`).
+    fn stream_constructor(&self, class: &str, args: &[Expr], line: u32) -> Option<Expr> {
+        let first = args.first()?;
+        let over = |class: &str, inner: Expr, rest: &[Expr]| Expr::NewObject {
+            class: class.to_string(),
+            args: std::iter::once(inner).chain(rest.iter().cloned()).collect(),
+            targs: None,
+            outer: None,
+            line,
+        };
+        if self.classes.contains_key(class) {
+            let console = self.classes.contains_key("StdOut$")
+                && class != "StdOut$"
+                && self.is_subclass(class, "OutputStream")
+                && self.expr_java_type(first).as_deref() == Some("PrintStream");
+            return console.then(|| over(class, over("StdOut$", first.clone(), &[]), &args[1..]));
+        }
+        let is_flag = |a: &&Expr| self.expr_java_type(a).as_deref() == Some("boolean");
+        let flag = args[1..].iter().find(is_flag).cloned();
+        match class {
+            "InputStreamReader" | "Scanner" if self.is_byte_stream(first, "InputStream") => {
+                let text = Self::stream_join("reader", vec![first.clone()], line);
+                Some(over(class, text, &[]))
+            }
+            "PrintStream" if self.is_byte_stream(first, "OutputStream") => {
+                let flag = flag.unwrap_or(Expr::Bool(false));
+                Some(Self::stream_join("print", vec![first.clone(), flag], line))
+            }
+            "OutputStreamWriter" if self.is_byte_stream(first, "OutputStream") => {
+                Some(Self::stream_join("writer", vec![first.clone()], line))
+            }
+            "PrintWriter" if self.is_byte_stream(first, "OutputStream") => {
+                let text = Self::stream_join("writer", vec![first.clone()], line);
+                Some(over(class, text, flag.as_slice()))
+            }
             _ => None,
         }
     }

@@ -14,7 +14,22 @@ use std::collections::{HashMap, HashSet};
 
 /// Rewrite the tokens of one unit.
 pub fn expand(toks: Vec<Token>) -> Vec<Token> {
-    instance_main(compact_source(static_imports(toks)))
+    stream_factories(instance_main(compact_source(static_imports(toks))))
+}
+
+/// `Files.newInputStream` and `newOutputStream` answer the library's byte
+/// streams, which only a program that uses them should carry, so they are
+/// declared with those (`Streams$`) and not in `Files`.
+fn stream_factories(mut toks: Vec<Token>) -> Vec<Token> {
+    for i in 2..toks.len() {
+        if matches!(ident(&toks[i]), Some("newInputStream" | "newOutputStream"))
+            && toks[i - 1].kind == Tok::Dot
+            && ident(&toks[i - 2]) == Some("Files")
+        {
+            toks[i - 2].kind = name("Streams$");
+        }
+    }
+    toks
 }
 
 fn ident(t: &Token) -> Option<&str> {

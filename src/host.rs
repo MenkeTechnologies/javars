@@ -14340,6 +14340,18 @@ fn system_static(
                 _ => Ok(fallback),
             }
         }
+        // Prints through `System.out` go to the writer given from here on.
+        ("System", "setOut" | "setErr", [w]) => match writer_of(w) {
+            Some(id) => {
+                let slot = usize::from(method == "setErr");
+                std_writer(slot == 1);
+                let mut handles = STD_WRITERS.with(Cell::get);
+                handles[slot] = Some(id);
+                STD_WRITERS.with(|s| s.set(handles));
+                Ok(Value::Undef)
+            }
+            None => npe(),
+        },
         ("System", "identityHashCode", [v]) => Ok(Value::Int(native::identity(v))),
         // The whole environment: the JDK's unmodifiable view of the
         // `HashMap` `ProcessEnvironment` fills, so it iterates in that map's
@@ -14760,6 +14772,14 @@ fn std_writer(err: bool) -> u32 {
     id
 }
 
+/// The stream `System.setOut`/`setErr` put in place of the process's own.
+fn redirected(err: bool) -> Option<u32> {
+    use crate::jio::Sink;
+    let id = STD_WRITERS.with(Cell::get)[usize::from(err)]?;
+    let own = if err { Sink::Stderr } else { Sink::Stdout };
+    with_writer(id, |w| w.sink != own)?.then_some(id)
+}
+
 /// The writer a value names, as its handle; `None` for anything else.
 fn writer_of(v: &Value) -> Option<u32> {
     let Value::Obj(id) = v else {
@@ -14837,7 +14857,7 @@ fn sink_write(sink: crate::jio::Sink, text: &str) -> Result<(), Fault> {
     match sink {
         Sink::Stdout => std_emit(false, text),
         Sink::Stderr => std_emit(true, text),
-        Sink::File(f) => write_file(f, text)?,
+        Sink::File(f) => write_sink(f, jstr::encoded(text).as_bytes())?,
         Sink::Handle(h) => writer_write(h, text)?,
         Sink::Buffer(b) => HEAP.with(|heap| {
             if let Some(HostObj::Builder { s, len, cap, .. }) =
@@ -14922,35 +14942,55 @@ fn writer_close(id: u32) -> Result<(), Fault> {
             closed[slot] = true;
             STD_CLOSED.with(|s| s.set(closed));
         }
-        Sink::File(f) => FILES.with(|t| t.borrow_mut()[f as usize] = None),
+        Sink::File(f) => close_sink(f),
         Sink::Own | Sink::Buffer(_) => {}
     }
     flushed
 }
 
 thread_local! {
-    /// The files writers write to, by the index in their [`crate::jio::Sink`];
-    /// a closed one leaves a hole. Cleared with the heap.
-    static FILES: RefCell<Vec<Option<std::fs::File>>> = const { RefCell::new(Vec::new()) };
+    /// The sinks output streams and writers end in, by the index in their
+    /// [`crate::jio::Sink`]. Cleared with the heap.
+    static FILES: RefCell<Vec<ByteSink>> = const { RefCell::new(Vec::new()) };
 }
 
-/// File `f` as the sink of a writer, answering its index.
-fn open_file(f: std::fs::File) -> u32 {
+/// Where bytes go: a file, or the array of a `ByteArrayOutputStream`.
+enum ByteSink {
+    File(std::fs::File),
+    Array(Vec<u8>),
+    Closed,
+}
+
+/// `s` as the sink of a writer, answering its index.
+fn open_sink(s: ByteSink) -> u32 {
     FILES.with(|t| {
         let mut t = t.borrow_mut();
-        t.push(Some(f));
+        t.push(s);
         t.len() as u32 - 1
     })
 }
 
-/// Write `text` to an open file as UTF-8.
-fn write_file(f: u32, text: &str) -> Result<(), Fault> {
+/// Close sink `f`; an array has nothing to close.
+fn close_sink(f: u32) {
+    FILES.with(|t| {
+        if let Some(s @ ByteSink::File(_)) = t.borrow_mut().get_mut(f as usize) {
+            *s = ByteSink::Closed;
+        }
+    });
+}
+
+/// Write `bytes` to sink `f`.
+fn write_sink(f: u32, bytes: &[u8]) -> Result<(), Fault> {
     use std::io::Write;
     FILES.with(|t| match t.borrow_mut().get_mut(f as usize) {
-        Some(Some(file)) => file
-            .write_all(jstr::encoded(text).as_bytes())
+        Some(ByteSink::File(file)) => file
+            .write_all(bytes)
             .map_err(|e| Fault::java("IOException", e.to_string())),
-        _ => Err(Fault::java("IOException", "Stream closed")),
+        Some(ByteSink::Array(a)) => {
+            a.extend_from_slice(bytes);
+            Ok(())
+        }
+        _ => Err(Fault::java("IOException", "Stream Closed")),
     })
 }
 
@@ -22503,6 +22543,18 @@ fn print_args(vm: &mut VM, argc: u8, newline: bool, err: bool) -> Value {
     } else {
         vals.iter().map(java_str).collect()
     };
+    if let Some(id) = redirected(err) {
+        let text = if newline { text + "\n" } else { text };
+        let flush = newline && with_writer(id, |w| w.autoflush).unwrap_or(false);
+        let written = writer_write(id, &text).and_then(|()| match flush {
+            true => writer_flush(id),
+            false => Ok(()),
+        });
+        return match written {
+            Ok(()) => Value::Undef,
+            Err(f) => raise(vm, f),
+        };
+    }
     // A stream closed through a writer built over it drops the write.
     if STD_CLOSED.with(Cell::get)[usize::from(err)] {
         return Value::Undef;

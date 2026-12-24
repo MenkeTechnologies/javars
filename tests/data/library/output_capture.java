@@ -1,0 +1,5 @@
+import java.io.*; import java.util.*; import java.nio.charset.StandardCharsets;
+public class T { static void hello() { System.out.println("captured"); System.out.printf("%d%n", 5); }
+ public static void main(String[] a) throws Exception { PrintStream old = System.out; ByteArrayOutputStream b = new ByteArrayOutputStream(); System.setOut(new PrintStream(b)); hello(); System.out.print('x'); System.setOut(old); System.out.println("[" + b.toString().replace("\n", "|") + "] " + b.size());
+  ByteArrayOutputStream c = new ByteArrayOutputStream(); PrintStream ps = new PrintStream(c, true, "UTF-8"); ps.println("é"); ps.flush(); System.out.println(c.size() + " " + c.toString(StandardCharsets.UTF_8).trim()); PrintWriter pw = new PrintWriter(c); pw.print("zz"); System.out.println(c.size()); pw.flush(); System.out.println(c.size());
+  try (Writer w = new OutputStreamWriter(c, StandardCharsets.UTF_8)) { w.write("qq"); } System.out.println(c); Properties p = new Properties(); p.load(new ByteArrayInputStream("k=v\nn=1".getBytes())); System.out.println(p.getProperty("n") + p.size()); } }

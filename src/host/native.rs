@@ -4,7 +4,10 @@
 //! the threads ([`super::threads`]), the clock and the time-zone database, the
 //! file system, digests, and a few reads of the host's own object model.
 
-use super::{array_items, heap_alloc, threads, Fault, HostObj, JavaNumeric, HEAP};
+use super::{
+    array_items, close_sink, heap_alloc, io_method, open_sink, system_static, threads, write_sink,
+    ByteSink, Fault, HostObj, JavaNumeric, FILES, HEAP,
+};
 use fusevm::{Value, VM};
 use std::cell::RefCell;
 use std::io::{ErrorKind, Read, Write};
@@ -101,6 +104,7 @@ pub(super) fn call(vm: &mut VM, method: &str, args: &[Value]) -> Result<Value, F
         )),
         ("memory", [which]) => Ok(Value::Int(memory(&text(which)))),
         ("pid", []) => Ok(Value::Int(i64::from(std::process::id()))),
+        _ if method.starts_with("stream$") => stream(vm, &method["stream$".len()..], args),
         _ => match (method.strip_prefix("file$"), args) {
             (Some(op), [path, rest @ ..]) => file(op, &text(path), rest),
             _ => Err(Fault::internal(format!(
@@ -396,6 +400,68 @@ fn io_fault(e: &std::io::Error, path: &str) -> Fault {
 }
 
 /// The operations on the file named by `path`.
+/// `Native$.stream$op(…)`: the sinks and console under the byte streams of
+/// `src/jdklib/streams.java`. A sink is named by its index.
+fn stream(vm: &mut VM, op: &str, args: &[Value]) -> Result<Value, Fault> {
+    use crate::jio::{Kind, Reader, Sink, WKind, Writer};
+    let sink = args.first().map_or(0, |s| s.jint() as u32);
+    let console = |vm: &mut VM| system_static(vm, "System", "#in", &[]).unwrap_or(Ok(Value::Undef));
+    let writer = |kind, autoflush| {
+        let w = Writer::new(kind, Sink::File(sink), autoflush);
+        Ok(Value::Obj(heap_alloc(HostObj::Writer(w))))
+    };
+    let array = |f: &mut dyn FnMut(&mut Vec<u8>)| {
+        FILES.with(|t| {
+            if let Some(ByteSink::Array(a)) = t.borrow_mut().get_mut(sink as usize) {
+                f(a);
+            }
+        })
+    };
+    match (op, args) {
+        ("array", []) => Ok(Value::Int(i64::from(open_sink(
+            ByteSink::Array(Vec::new()),
+        )))),
+        ("write", [_, data, off, len]) => {
+            let (off, len) = (off.jint() as usize, len.jint() as usize);
+            write_sink(sink, &bytes_of(data)[off..off + len]).map(|()| Value::Undef)
+        }
+        ("bytes", [_]) => {
+            let mut out = Vec::new();
+            array(&mut |a| out.clone_from(a));
+            Ok(byte_array(&out))
+        }
+        ("size", [_]) => {
+            let mut n = 0;
+            array(&mut |a| n = a.len());
+            Ok(Value::Int(n as i64))
+        }
+        ("reset", [_]) => {
+            array(&mut |a| a.clear());
+            Ok(Value::Undef)
+        }
+        ("close", [_]) => {
+            close_sink(sink);
+            Ok(Value::Undef)
+        }
+        ("print", [_, autoflush]) => writer(WKind::PrintStream, autoflush.is_truthy()),
+        ("writer", [_]) => writer(WKind::OutputStreamWriter, false),
+        ("console", []) => console(vm),
+        ("stdin", []) => {
+            let input = console(vm)?;
+            io_method(&input, "read", &[]).unwrap_or(Ok(Value::Int(-1)))
+        }
+        // A `Reader` decodes leniently, as over a file.
+        ("reader", [data]) => {
+            let s = String::from_utf8_lossy(&bytes_of(data)).into_owned();
+            let r = Reader::text(Kind::InputStreamReader, &text(&readable(s)?));
+            Ok(Value::Obj(heap_alloc(HostObj::Reader(r))))
+        }
+        _ => Err(Fault::internal(format!(
+            "javars: unknown stream operation `{op}`"
+        ))),
+    }
+}
+
 /// The `System` properties that describe the machine and the user running the
 /// program; `None` for every other key.
 pub(super) fn machine_property(key: &str) -> Option<String> {
@@ -465,10 +531,13 @@ fn file(op: &str, path: &str, args: &[Value]) -> Result<Value, Fault> {
         ("writer", [append]) => {
             use crate::jio::{Sink, WKind, Writer};
             let f = open_for_write(p, append.is_truthy()).map_err(fail)?;
-            let sink = Sink::File(super::open_file(f));
+            let sink = Sink::File(open_sink(ByteSink::File(f)));
             let w = Writer::new(WKind::OutputStreamWriter, sink, false);
             Ok(Value::Obj(heap_alloc(HostObj::Writer(w))))
         }
+        ("open", [append]) => open_for_write(p, append.is_truthy())
+            .map(|f| Value::Int(i64::from(open_sink(ByteSink::File(f)))))
+            .map_err(fail),
         ("bytes", []) => std::fs::read(p).map(|b| byte_array(&b)).map_err(fail),
         ("write", [data, append]) => {
             let bytes = match data {
