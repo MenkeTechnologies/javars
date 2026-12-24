@@ -1,0 +1,12 @@
+[one, two, three]
+14
+> one
+> two
+> three
+5
+2
+true 21 false
+true false
+/nonexistent/x (No such file or directory)
+/nonexistent/x
+c.txt /a/b /a/b/c.txt

@@ -5,7 +5,7 @@
 //!
 //! Each `tests/data/library/NAME.java` was run on OpenJDK 27 under
 //! `-Duser.language=en -Duser.country=`, and its standard output is frozen in
-//! `NAME.out`, so the suite needs no JDK in CI. The programs are written so that
+//! `NAME.expected`, so the suite needs no JDK in CI. The programs are written so that
 //! their output does not depend on the schedule, the machine's zone or its files.
 
 use std::process::Command;
@@ -14,7 +14,7 @@ use std::process::Command;
 /// JDK's.
 fn check(name: &str, status: i32) {
     let data = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/data/library");
-    let want = std::fs::read_to_string(format!("{data}/{name}.out")).expect("frozen output");
+    let want = std::fs::read_to_string(format!("{data}/{name}.expected")).expect("frozen output");
     let out = Command::new(env!("CARGO_BIN_EXE_java"))
         .arg(format!("{data}/{name}.java"))
         .output()

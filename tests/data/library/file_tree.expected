@@ -1,0 +1,18 @@
+1:alpha 1
+2:beta 2
+3:gamma 3
+6
+5 36 true true true
+over
+/no/such (No such file or directory)
+java.io.FileNotFoundException: /no/such (No such file or directory)
+java.nio.file.NoSuchFileException: /no/such
+{a=1, b=2, c=3}
+16
+[, sub, sub/x.csv]
+exists
+false 16
+not empty
+false
+/a/c/d.tar.gz d.tar.gz /a/b/../c/. 6 / /a/b/../c/./q ../c/d true true
+x;y;z;a/b/c.txt a null

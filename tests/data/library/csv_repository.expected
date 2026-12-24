@@ -1,0 +1,11 @@
+dup a1
+a1,Axe,3,20.00,2024-03-01,ACTIVE
+b2,Bolt,100,0.25,2024-02-28,ACTIVE
+c3,Cog,7,2.50,2023-02-28,DISCONTINUED
+{DISCONTINUED=17.5, ACTIVE=85.0}
+Axe
+Cog  |    7|   17.50|Feb 28, 2023
+Bolt |  100|   25.00|Feb 28, 2024
+Axe  |    3|   60.00|Mar 1, 2024
+qty < 0: -1
+Text '2024-13-01' could not be parsed: Invalid value for MonthOfYear (valid values 1 - 12): 13@0

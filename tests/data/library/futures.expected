@@ -1,0 +1,18 @@
+14
+java.util.concurrent.CompletionException:java.lang.IllegalArgumentException: bad
+java.lang.IllegalArgumentException: bad|bad
+java.lang.IllegalArgumentException: bad
+handled
+[1, 4, 9, 16, 25]
+run
+then
+10
+manualtrue
+timeout null
+14
+true
+true
+late
+144
+virt
+null true

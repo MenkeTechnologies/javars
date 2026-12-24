@@ -1,0 +1,14 @@
+tick 1
+tick 2
+tick 3
+9
+7
+W java.lang.RuntimeException: in thread
+woke
+current thread is not owner
+10minefalsemain
+{a=3, b=2}
+5
+q=1
+[1, 2, 3, 9]
+end

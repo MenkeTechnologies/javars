@@ -1,0 +1,13 @@
+5050 producer TERMINATED
+2000
+abc
+true 0
+barrier
+3
+java.lang.IllegalStateException: boom | java.lang.IllegalStateException: boom
+true true true
+rejected
+interrupted false
+1 true false
+xyfalse
+6
