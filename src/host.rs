@@ -11118,25 +11118,12 @@ fn stream_drive(
 
 /// Sort by a comparator closure, or by the natural order when there is none.
 ///
-/// A stable insertion sort driven by the comparator, because a user comparator
-/// re-enters the VM and `slice::sort_by` cannot call back into it.
+/// The one sort `List.sort` uses ([`sort_with`]), a refusal being raised here.
 fn sort_values(vm: &mut VM, items: Vec<Value>, cmp: Option<&Value>) -> Vec<Value> {
-    let mut out: Vec<Value> = Vec::with_capacity(items.len());
-    for v in items {
-        let mut at = out.len();
-        while at > 0 {
-            let ord = match cmp {
-                Some(c) => invoke_closure(vm, c, &[out[at - 1].clone(), v.clone()]).jint(),
-                None => natural_cmp(&out[at - 1], &v) as i64,
-            };
-            if ord <= 0 {
-                break;
-            }
-            at -= 1;
-        }
-        out.insert(at, v);
-    }
-    out
+    sort_with(vm, items, cmp.unwrap_or(&Value::Undef)).unwrap_or_else(|f| {
+        raise(vm, f);
+        Vec::new()
+    })
 }
 
 /// Every element a pipeline yields.

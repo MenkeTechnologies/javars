@@ -77,6 +77,15 @@ programs! {
     /// Text and data streams over the console beside in-memory ones.
     console_streams => 0;
     binary_files => 0;
+    /// `C::m` is the static of `C`, not of whichever class declares an `m`.
+    static_method_references => 0;
+    /// `sorted()` orders a user's `Comparable`, stably and in n log n.
+    stream_natural_order => 0;
+    /// A constant's body and a static method name the other constants bare.
+    enum_sibling_constants => 0;
+    state_machine_and_graph => 0;
+    log_report => 0;
+    sealed_expressions => 0;
     /// Methods, fields and types outside any class, `void main`, and `IO`.
     compact_source_file => 0;
     instance_main => 0;

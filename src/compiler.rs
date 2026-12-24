@@ -1644,12 +1644,23 @@ impl Compiler {
         if self.is_local(name) {
             return None;
         }
-        let this = self.this_class.as_deref()?;
-        let info = self.classes.get(this)?;
-        info.enum_constants
-            .iter()
-            .any(|c| c == name)
-            .then(|| this.to_string())
+        self.enclosing_enums()
+            .find(|c| self.classes[*c].enum_constants.iter().any(|k| k == name))
+            .map(str::to_string)
+    }
+
+    /// The enums whose members the code being compiled can name bare: the class
+    /// it stands in, or the enum that class is a constant's body of.
+    fn enclosing_enums(&self) -> impl Iterator<Item = &str> {
+        let enclosing = [self.this_class.as_deref(), self.current_class.as_deref()];
+        enclosing.into_iter().flatten().filter_map(|c| {
+            let info = self.classes.get(c)?;
+            if info.is_enum {
+                return Some(c);
+            }
+            let sup = info.superclass.as_deref()?;
+            self.classes.get(sup)?.is_enum.then_some(sup)
+        })
     }
 
     /// The type of `EnumName.values()` / `EnumName.valueOf(s)` — the two enum
@@ -1676,15 +1687,7 @@ impl Compiler {
         {
             return None;
         }
-        let enclosing = [self.this_class.as_deref(), self.current_class.as_deref()];
-        let class = enclosing.into_iter().flatten().find_map(|c| {
-            let info = self.classes.get(c)?;
-            if info.is_enum {
-                return Some(c.to_string());
-            }
-            let sup = info.superclass.as_deref()?;
-            self.classes.get(sup)?.is_enum.then(|| sup.to_string())
-        })?;
+        let class = self.enclosing_enums().next()?.to_string();
         Some(Expr::MethodCall {
             recv: Box::new(Expr::Var(class)),
             method: name.to_string(),
@@ -7033,12 +7036,13 @@ impl Compiler {
                 )));
             }
             // `Helper::twice` — a `static` method of a user class.
-            if let Some(arity) = self.unique_static_arity(method) {
+            if let Some(arity) = self.unique_static_arity(name, method) {
                 let ps = mk(arity);
                 return Ok(Some(lambda(
                     ps.clone(),
-                    Expr::Call {
-                        name: method.to_string(),
+                    Expr::MethodCall {
+                        recv: Box::new(Expr::Var(name.to_string())),
+                        method: method.to_string(),
                         args: vars(&ps),
                         line,
                     },
@@ -7269,15 +7273,38 @@ impl Compiler {
     /// name gives a method reference no unambiguous arity).
     fn unique_method_arity(&self, class: &str, method: &str) -> Option<usize> {
         let ci = self.classes.get(class)?;
-        let mut it = ci.methods.iter().filter(|m| m.name == method);
-        let first = it.next()?;
-        it.next().is_none().then_some(first.param_tys.len())
+        let named = ci.methods.iter().filter(|m| m.name == method);
+        self.referenced_arity(class, named.map(|m| m.param_tys.len()).collect())
     }
 
-    /// The parameter count of a user `static` method with exactly one overload.
-    fn unique_static_arity(&self, method: &str) -> Option<usize> {
+    /// The parameter count of the `static` method `method` that `class` has,
+    /// its own or inherited, when it has exactly one.
+    fn unique_static_arity(&self, class: &str, method: &str) -> Option<usize> {
         let sigs = self.methods.get(method)?;
-        (sigs.len() == 1).then(|| sigs[0].param_tys.len())
+        let named = sigs.iter().filter(|s| self.is_subclass(class, &s.owner));
+        // `Path::of` leaves the variable arguments of the JDK's method out.
+        let library = self.is_library_class(class);
+        let count = |s: &MethodSig| s.param_tys.len() - usize::from(s.varargs && library);
+        self.referenced_arity(class, named.map(count).collect())
+    }
+
+    /// Whether `class` is one [`crate::jdklib`] supplied.
+    fn is_library_class(&self, class: &str) -> bool {
+        self.classes
+            .get(class)
+            .is_some_and(|c| c.binary.starts_with("java."))
+    }
+
+    /// The parameter count a method reference names among overloads of these
+    /// counts. More than one is ambiguous in a user's class; the JDK's extra
+    /// overloads add options (`LocalDate.parse(text, format)`), so a reference
+    /// to a library method means the shortest that takes anything.
+    fn referenced_arity(&self, class: &str, mut counts: Vec<usize>) -> Option<usize> {
+        if counts.len() > 1 && self.is_library_class(class) {
+            counts.sort_unstable();
+            return counts.iter().find(|n| **n > 0).copied();
+        }
+        (counts.len() == 1).then(|| counts[0])
     }
 
     /// Lower one instance method to a subroutine named `Class#method#argc`. Slot
@@ -10017,6 +10044,17 @@ impl Compiler {
             };
             if let Some(args) = natural {
                 return self.method_call(recv, method, &args, line);
+            }
+        }
+        // `Stream.sorted()` likewise, in a program that has a `Comparable`
+        // class of its own; without one the host's order is the elements'.
+        if method == "sorted" && args.is_empty() && self.expr_class(recv).is_none() {
+            let comparable = self
+                .classes
+                .values()
+                .any(|c| c.methods.iter().any(|m| m.name == "compareTo"));
+            if comparable {
+                return self.method_call(recv, method, &[natural_order_comparator(line)], line);
             }
         }
         // `Collections.max`/`min`/`binarySearch` with no comparator (or a
