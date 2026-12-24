@@ -21,6 +21,7 @@ pub mod jbigdec;
 pub mod jbitset;
 pub mod jdk_generic_statics;
 pub mod jdk_supertypes;
+pub mod jdklib;
 pub mod jio;
 pub mod jrandom;
 pub mod jstr;
@@ -60,6 +61,9 @@ pub fn parse(src: &str) -> Result<ast::Program, String> {
     // Definite assignment (JLS 16) and the checks that ride on it: final
     // reassignment, forward references, effective finality.
     flow::check(&prog)?;
+    // The JDK types javars supplies as Java source, which may themselves throw
+    // and take lambdas, so they come before the prelude.
+    jdklib::inject(&mut prog)?;
     // A program that throws or catches also declares, implicitly, the
     // `java.lang` throwable classes it names — there is no JDK to import them
     // from. No-op for every other program (see [`prelude::inject`]).
@@ -95,6 +99,22 @@ pub(crate) fn supertype_map(prog: &ast::Program) -> std::collections::HashMap<St
                 sups.push("Record".to_string());
             }
             (c.name.clone(), sups)
+        })
+        .collect()
+}
+
+/// Every declared class → the superclass `Class.getSuperclass` answers.
+pub(crate) fn superclass_map(prog: &ast::Program) -> std::collections::HashMap<String, String> {
+    prog.classes
+        .iter()
+        .map(|c| {
+            let implied = match (c.is_enum, c.is_record) {
+                (true, _) => "Enum",
+                (_, true) => "Record",
+                _ => "Object",
+            };
+            let sup = c.superclass.clone().filter(|_| !c.is_interface);
+            (c.name.clone(), sup.unwrap_or_else(|| implied.to_string()))
         })
         .collect()
 }
@@ -168,6 +188,9 @@ fn run_chunk(
     vm.set_numeric_hook(std::sync::Arc::new(host::numeric_hook));
     vm.enable_tracing_jit();
     let result = vm.run();
+    host::threads::drain(&mut vm);
+    host::threads::shut_down(&mut vm);
+    host::native::delete_at_exit();
     // A host builtin fault (inline-Rust FFI compile/call error, or a `String`
     // method fault such as an out-of-range index) stashes its message and halts
     // the VM. The VM reports `Ok(top-of-stack)` when a value remains on the
@@ -199,6 +222,7 @@ pub fn run_str_args(src: &str, argv: &[String]) -> Result<Value, String> {
     let binaries = binary_name_map(&prog);
     let chunk = compiler::compile(&prog)?;
     host::set_functional_sams(functional_sam_map(&prog));
+    host::set_superclasses(superclass_map(&prog));
     run_chunk(chunk, supers, binaries, prog.uses_exceptions, argv)
 }
 

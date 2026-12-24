@@ -279,6 +279,7 @@ fn run_debug(path: &str) -> Result<(), String> {
     crate::host::set_supertypes(crate::supertype_map(&prog));
     crate::host::set_binary_names(crate::binary_name_map(&prog));
     crate::host::set_functional_sams(crate::functional_sam_map(&prog));
+    crate::host::set_superclasses(crate::superclass_map(&prog));
     crate::host::set_exceptions_enabled(prog.uses_exceptions);
     let mut vm = VM::new(chunk);
     crate::host::install_debug(&mut vm);

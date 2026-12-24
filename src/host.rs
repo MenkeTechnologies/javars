@@ -19,6 +19,9 @@
 //!    never a concatenation; see `java_numeric`.
 
 use crate::jstr;
+pub mod native;
+pub mod threads;
+
 use fusevm::{NumOp, Value, VM};
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
@@ -2319,6 +2322,8 @@ thread_local! {
     /// interfaces), populated by [`set_supertypes`] before a run. Used by
     /// `instanceof` and default `toString` to walk the supertype graph.
     static SUPERS: RefCell<HashMap<String, Vec<String>>> = RefCell::new(HashMap::new());
+    /// Declared class → its superclass, populated by [`set_superclasses`].
+    static SUPERCLASS: RefCell<HashMap<String, String>> = RefCell::new(HashMap::new());
     /// Simple class name → Java's binary name (`Outer$Nested`), populated by
     /// [`set_binary_names`] before a run. Only nested types have an entry that
     /// differs from the key.
@@ -2686,6 +2691,8 @@ pub fn heap_reset() {
     COMPUTING.with(|c| c.borrow_mut().clear());
     INTERNED.with(|i| i.borrow_mut().clear());
     SUPERS.with(|s| s.borrow_mut().clear());
+    threads::reset();
+    FILES.with(|f| f.borrow_mut().clear());
     SORT_CMP.with(|s| s.borrow_mut().clear());
     USER_COLLS.with(|u| u.borrow_mut().clear());
     EVICTING.with(|e| e.set(false));
@@ -2830,6 +2837,13 @@ pub fn set_supertypes(map: HashMap<String, Vec<String>>) {
 /// running the chunk; read by `qualified_or_binary`.
 pub fn set_binary_names(map: HashMap<String, String>) {
     BINARY.with(|b| *b.borrow_mut() = map);
+}
+
+/// Record each declared class's superclass (`Object` when it names none, and
+/// for an interface). Call before running the chunk; read by
+/// `Class.getSuperclass`.
+pub fn set_superclasses(map: HashMap<String, String>) {
+    SUPERCLASS.with(|s| *s.borrow_mut() = map);
 }
 
 /// Record each functional interface's single abstract method name. Call before
@@ -3456,15 +3470,63 @@ fn class_of(v: &Value) -> Option<(String, bool)> {
 /// `Class.toString()`: `class T$A`, `interface T$I`, and the bare name for a
 /// primitive.
 fn class_to_string(name: &str, interface: bool) -> String {
-    let primitive = matches!(
-        name,
-        "int" | "long" | "short" | "byte" | "char" | "float" | "double" | "boolean" | "void"
-    );
-    match (primitive, interface) {
+    match (is_primitive_name(name), interface) {
         (true, _) => name.to_string(),
         (false, true) => format!("interface {name}"),
         (false, false) => format!("class {name}"),
     }
+}
+
+fn is_primitive_name(name: &str) -> bool {
+    matches!(
+        name,
+        "int" | "long" | "short" | "byte" | "char" | "float" | "double" | "boolean" | "void"
+    )
+}
+
+/// The superclass of a `java.lang`/`java.math` value class.
+fn jdk_superclass(name: &str) -> Option<&'static str> {
+    match name {
+        "java.lang.Integer"
+        | "java.lang.Long"
+        | "java.lang.Short"
+        | "java.lang.Byte"
+        | "java.lang.Double"
+        | "java.lang.Float"
+        | "java.math.BigInteger"
+        | "java.math.BigDecimal" => Some("java.lang.Number"),
+        "java.lang.String" | "java.lang.Boolean" | "java.lang.Character" | "java.lang.Number" => {
+            Some("java.lang.Object")
+        }
+        _ => None,
+    }
+}
+
+/// `Class.isInstance`: whether `v` is an instance of the class of binary name
+/// `name`. Nothing is an instance of a primitive type.
+fn class_admits(name: &str, v: &Value) -> bool {
+    !is_primitive_name(name)
+        && !matches!(v, Value::Undef)
+        && match (class_of(v), name.starts_with('[')) {
+            (Some(_), _) => matches!(name, "java.lang.Class" | "java.lang.Object"),
+            (None, true) => array_type(v)
+                .and_then(|t| array_descriptor(&t))
+                .is_some_and(|d| d == name),
+            (None, false) => is_instance_of(v, &simple_class_name(name)),
+        }
+}
+
+/// The superclass and the interfaces the declared class of binary name `name`
+/// names; `None` for a type the program does not declare.
+fn declared_parents(name: &str) -> Option<(String, Vec<String>)> {
+    let simple = simple_class_name(name);
+    let superclass = SUPERCLASS.with(|s| s.borrow().get(&simple).cloned())?;
+    let interfaces = SUPERS.with(|s| s.borrow().get(&simple).cloned())?;
+    let interfaces = interfaces
+        .into_iter()
+        .filter(|i| *i != superclass)
+        .collect();
+    Some((superclass, interfaces))
 }
 
 /// The methods a `Class` object answers; `None` for any other receiver.
@@ -3475,6 +3537,16 @@ fn class_method(recv: &Value, method: &str, args: &[Value]) -> Option<Result<Val
     };
     Some(Ok(match (method, args.len()) {
         ("getName" | "getTypeName", 0) => Value::str(s.clone()),
+        // The name an `import` spells; an anonymous class has none.
+        ("getCanonicalName", 0) if !s.starts_with('[') => {
+            let anonymous = s
+                .rsplit_once('$')
+                .is_some_and(|(_, n)| n.starts_with(|c: char| c.is_ascii_digit()));
+            match anonymous {
+                true => Value::Undef,
+                false => Value::str(s.replace('$', ".")),
+            }
+        }
         // `getSimpleName()` drops the package and enclosing-class qualifiers.
         ("getSimpleName", 0) => Value::str(simple_class_name(&s).to_string()),
         ("toString", 0) => Value::str(class_to_string(&s, interface)),
@@ -3489,6 +3561,83 @@ fn class_method(recv: &Value, method: &str, args: &[Value]) -> Option<Result<Val
         // A record or enum class, by its supertype in the class graph.
         ("isRecord", 0) => Value::bool(is_subclass_of(&simple_class_name(&s), "Record")),
         ("isEnum", 0) => Value::bool(is_subclass_of(&simple_class_name(&s), "Enum")),
+        ("isPrimitive", 0) => Value::bool(!s.contains(['.', '$', '[']) && is_primitive_name(&s)),
+        ("isInstance", 1) => Value::bool(class_admits(&s, &args[0])),
+        ("cast", 1) => {
+            let v = &args[0];
+            if !matches!(v, Value::Undef) && !class_admits(&s, v) {
+                let from = value_class(v).map_or_else(String::new, |c| {
+                    qualified_or_binary(&qualify_class_name(&c))
+                });
+                return Some(Err(Fault::java(
+                    "ClassCastException",
+                    format!("Cannot cast {from} to {s}"),
+                )));
+            }
+            v.clone()
+        }
+        ("isAssignableFrom", 1) => {
+            let Some((from, from_interface)) = class_of(&args[0]) else {
+                return Some(Err(Fault::java("NullPointerException", String::new())));
+            };
+            let object = s == "java.lang.Object" && !is_primitive_name(&from);
+            Value::bool(
+                s == from
+                    || object
+                    || (!from.starts_with('[')
+                        && !(from_interface && !interface)
+                        && is_subclass_of(&simple_class_name(&from), &simple_class_name(&s))),
+            )
+        }
+        ("getComponentType" | "componentType", 0) => match s.strip_prefix('[') {
+            Some(c) => intern_class(
+                match descriptor_primitive(c) {
+                    Some(p) => p.to_string(),
+                    None => c
+                        .strip_prefix('L')
+                        .and_then(|r| r.strip_suffix(';'))
+                        .unwrap_or(c)
+                        .to_string(),
+                },
+                false,
+            ),
+            None => Value::Undef,
+        },
+        ("getPackageName", 0) => Value::str(match s.rsplit_once('.') {
+            Some((package, _)) => package.to_string(),
+            None if is_primitive_name(&s) => "java.lang".to_string(),
+            None => String::new(),
+        }),
+        ("getSuperclass", 0) if interface || s == "java.lang.Object" || is_primitive_name(&s) => {
+            Value::Undef
+        }
+        ("getSuperclass", 0) if s.starts_with('[') => {
+            intern_class("java.lang.Object".to_string(), false)
+        }
+        ("getSuperclass", 0) if jdk_superclass(&s).is_some() => {
+            intern_class(jdk_superclass(&s).unwrap_or_default().to_string(), false)
+        }
+        // The class a nested one is written in; its own name has no `$`.
+        ("getEnclosingClass" | "getDeclaringClass", 0) => match s.rsplit_once('$') {
+            Some((outer, _)) => intern_class(outer.to_string(), false),
+            None => Value::Undef,
+        },
+        ("isMemberClass", 0) => Value::bool(
+            s.rsplit_once('$')
+                .is_some_and(|(_, n)| !n.starts_with(|c: char| c.is_ascii_digit())),
+        ),
+        ("getSuperclass", 0) if declared_parents(&s).is_some() => {
+            let (sup, _) = declared_parents(&s).unwrap_or_default();
+            intern_class(qualified_or_binary(&sup), false)
+        }
+        ("getInterfaces", 0) if declared_parents(&s).is_some() => {
+            let (_, interfaces) = declared_parents(&s).unwrap_or_default();
+            let classes = interfaces
+                .iter()
+                .map(|i| intern_class(qualified_or_binary(i), true))
+                .collect();
+            Value::Obj(heap_alloc(HostObj::Array(classes)))
+        }
         // `Class` overrides neither: identity, and the identity hash.
         ("equals", 1) => Value::bool(matches!(args[0], Value::Obj(o) if o == *id)),
         ("hashCode", 0) => Value::Int(i64::from(*id)),
@@ -7103,11 +7252,27 @@ fn iter_token_of(v: &Value) -> i64 {
     let Value::Obj(id) = v else {
         return -1;
     };
+    if weakly_consistent(*id) {
+        return -1;
+    }
     HEAP.with(|h| match h.borrow().get(*id as usize) {
         Some(HostObj::List { mods, .. }) => *mods as i64,
         Some(HostObj::Set { items, .. }) => items.len() as i64,
         Some(HostObj::Map { entries, .. }) => entries.len() as i64,
         _ => -1,
+    })
+}
+
+/// Whether the collection is one of `java.util.concurrent`'s, whose iterators
+/// never raise `ConcurrentModificationException`.
+fn weakly_consistent(id: u32) -> bool {
+    USER_COLLS.with(|u| {
+        u.borrow().get(&id).is_some_and(|c| {
+            let c = c.class.as_str();
+            c.starts_with("Concurrent")
+                || c.starts_with("CopyOnWrite")
+                || c.ends_with("BlockingQueue")
+        })
     })
 }
 
@@ -7135,10 +7300,11 @@ fn b_iter_has(vm: &mut VM, _argc: u8) -> Value {
         return Value::bool(false);
     };
     sync_view(*src);
+    let live = !weakly_consistent(*src);
     let more = HEAP.with(|h| {
         let heap = h.borrow();
         match heap.get(*src as usize) {
-            Some(HostObj::List { items, .. }) => Some(at != items.len()),
+            Some(HostObj::List { items, .. }) if live => Some(at != items.len()),
             _ => None,
         }
         .or_else(|| match heap.get(*arr as usize) {
@@ -7160,10 +7326,11 @@ fn b_iter_get(vm: &mut VM, _argc: u8) -> Value {
     let (Value::Obj(src), Value::Obj(arr)) = (&args[0], &args[2]) else {
         return Value::Undef;
     };
+    let live = !weakly_consistent(*src);
     let item = HEAP.with(|h| {
         let heap = h.borrow();
         match heap.get(*src as usize) {
-            Some(HostObj::List { items, .. }) => items.get(at).cloned(),
+            Some(HostObj::List { items, .. }) if live => items.get(at).cloned(),
             _ => match heap.get(*arr as usize) {
                 Some(HostObj::Array(a)) => a.get(at).cloned(),
                 _ => None,
@@ -11010,6 +11177,8 @@ fn stream_method(
             )
         }
         ("map", 1) => stage(Stage::Map(args[0].clone())),
+        // A pipeline holds nothing open: `Files.lines` has read its file.
+        ("close", 0) => Ok(Value::Undef),
         ("flatMap", 1) => stage(Stage::FlatMap(args[0].clone())),
         // The shape-changing flat maps: each mapped stream's elements go on in
         // place of the element, into a pipeline of the named primitive shape.
@@ -11799,6 +11968,9 @@ fn optional_method(
 /// is; javars's walks the set as it stands, which is noted in BUGS.md rather
 /// than papered over with a counter invented here.
 fn iter_mods(id: u32) -> u64 {
+    if weakly_consistent(id) {
+        return 0;
+    }
     list_mods(id as usize).unwrap_or(0)
 }
 
@@ -13981,6 +14153,12 @@ fn b_static_dispatch(vm: &mut VM, argc: u8) -> Value {
             }
         };
     }
+    if class == "Native$" {
+        return match native::call(vm, &method, &args) {
+            Ok(v) => v,
+            Err(f) => raise(vm, f),
+        };
+    }
     if class == "EnumSet" {
         return match enum_set_static(vm, &method, &args) {
             Ok(v) => v,
@@ -14144,6 +14322,10 @@ fn system_static(
                 "line.separator" => Ok(Value::str("\n".to_string())),
                 "file.separator" => Ok(Value::str("/".to_string())),
                 "path.separator" => Ok(Value::str(":".to_string())),
+                // What describes the machine and the user rather than the JVM.
+                k if native::machine_property(k).is_some() => {
+                    Ok(Value::str(native::machine_property(k).unwrap_or_default()))
+                }
                 k if [
                     "java.", "jdk.", "os.", "user.", "sun.", "file.", "line.", "path.", "native.",
                     "stdout.", "stderr.",
@@ -14158,6 +14340,7 @@ fn system_static(
                 _ => Ok(fallback),
             }
         }
+        ("System", "identityHashCode", [v]) => Ok(Value::Int(native::identity(v))),
         // The whole environment: the JDK's unmodifiable view of the
         // `HashMap` `ProcessEnvironment` fills, so it iterates in that map's
         // order (see [`jdk_environment_order`]).
@@ -14654,6 +14837,7 @@ fn sink_write(sink: crate::jio::Sink, text: &str) -> Result<(), Fault> {
     match sink {
         Sink::Stdout => std_emit(false, text),
         Sink::Stderr => std_emit(true, text),
+        Sink::File(f) => write_file(f, text)?,
         Sink::Handle(h) => writer_write(h, text)?,
         Sink::Buffer(b) => HEAP.with(|heap| {
             if let Some(HostObj::Builder { s, len, cap, .. }) =
@@ -14714,7 +14898,7 @@ fn writer_flush(id: u32) -> Result<(), Fault> {
             let _ = std::io::stderr().flush();
             Ok(())
         }
-        Sink::Own | Sink::Buffer(_) => Ok(()),
+        Sink::File(_) | Sink::Own | Sink::Buffer(_) => Ok(()),
     }
 }
 
@@ -14738,9 +14922,36 @@ fn writer_close(id: u32) -> Result<(), Fault> {
             closed[slot] = true;
             STD_CLOSED.with(|s| s.set(closed));
         }
+        Sink::File(f) => FILES.with(|t| t.borrow_mut()[f as usize] = None),
         Sink::Own | Sink::Buffer(_) => {}
     }
     flushed
+}
+
+thread_local! {
+    /// The files writers write to, by the index in their [`crate::jio::Sink`];
+    /// a closed one leaves a hole. Cleared with the heap.
+    static FILES: RefCell<Vec<Option<std::fs::File>>> = const { RefCell::new(Vec::new()) };
+}
+
+/// File `f` as the sink of a writer, answering its index.
+fn open_file(f: std::fs::File) -> u32 {
+    FILES.with(|t| {
+        let mut t = t.borrow_mut();
+        t.push(Some(f));
+        t.len() as u32 - 1
+    })
+}
+
+/// Write `text` to an open file as UTF-8.
+fn write_file(f: u32, text: &str) -> Result<(), Fault> {
+    use std::io::Write;
+    FILES.with(|t| match t.borrow_mut().get_mut(f as usize) {
+        Some(Some(file)) => file
+            .write_all(jstr::encoded(text).as_bytes())
+            .map_err(|e| Fault::java("IOException", e.to_string())),
+        _ => Err(Fault::java("IOException", "Stream closed")),
+    })
 }
 
 /// A writer's constructor. `inner` is what it wraps; the result is `None` when

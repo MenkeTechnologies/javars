@@ -42,6 +42,9 @@ pub struct Program {
     /// [`crate::prelude::inject`], which supplies the functional interfaces —
     /// a program with no lambda carries none of them.
     pub uses_functional: bool,
+    /// The JDK types [`crate::jdklib`] supplies as Java source that the unit
+    /// names. Set by the parser, and taken by [`crate::jdklib::inject`].
+    pub library: crate::jdklib::Needed,
 }
 
 /// Field holding an enum constant's `name()`. `#` is not a legal Java identifier

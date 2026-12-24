@@ -127,6 +127,11 @@ enum NumType {
     Other,
 }
 
+/// The prefix of the pseudo-type overload resolution gives a lambda or method
+/// reference argument, which has no type of its own: its shape (see
+/// [`Compiler::lambda_shape`]) and, for a lambda, its parameter count follow.
+const LAMBDA_ARG: &str = "#lambda";
+
 /// Map a declaration-position type name to its numeric category. Returns `None`
 /// for `var` and unknown types, whose category is inferred from an initializer.
 fn numtype_of_ty(ty: &str) -> Option<NumType> {
@@ -1904,19 +1909,53 @@ impl Compiler {
         args: &[Expr],
         line: u32,
     ) -> Option<Expr> {
-        let (Expr::Var(c), "valueOf", [Expr::ClassLit(lit), name]) = (recv, method, args) else {
-            return None;
+        let (class, method, args) = match (recv, method, args) {
+            (Expr::Var(c), "valueOf", [class, name]) if c == "Enum" && !self.is_declared_var(c) => {
+                (class, "valueOf", vec![name.clone()])
+            }
+            // `Color.class.getEnumConstants()` is `Color.values()`.
+            (class, "getEnumConstants", [])
+                if matches!(class, Expr::ClassLit(_))
+                    || self.expr_java_type(class).as_deref() == Some("Class") =>
+            {
+                (class, "values", Vec::new())
+            }
+            _ => return None,
         };
-        if c != "Enum" || self.is_declared_var(c) {
-            return None;
-        }
-        let simple = self.class_lit_class(lit);
-        self.classes.get(simple)?.is_enum.then(|| Expr::MethodCall {
+        let call_on = |simple: &str| Expr::MethodCall {
             recv: Box::new(Expr::Var(simple.to_string())),
             method: method.to_string(),
-            args: vec![name.clone()],
+            args: args.clone(),
             line,
-        })
+        };
+        match class {
+            Expr::ClassLit(lit) => {
+                let simple = self.class_lit_class(lit);
+                self.classes.get(simple)?.is_enum.then(|| call_on(simple))
+            }
+            // A `Class<E>` held in a variable is one of the declared enums, or
+            // no enum, whose constants are `null`.
+            Expr::Var(_) => {
+                let mut enums: Vec<&String> = self
+                    .classes
+                    .iter()
+                    .filter(|(_, ci)| ci.is_enum)
+                    .map(|(n, _)| n)
+                    .collect();
+                enums.sort();
+                let none = Expr::Var(NULL_LITERAL.to_string());
+                Some(enums.into_iter().rev().fold(none, |els, e| Expr::Ternary {
+                    cond: Box::new(Expr::Binary {
+                        op: BinOp::Eq,
+                        lhs: Box::new(class.clone()),
+                        rhs: Box::new(Expr::ClassLit(e.clone())),
+                    }),
+                    then: Box::new(call_on(e)),
+                    els: Box::new(els),
+                }))
+            }
+            _ => None,
+        }
     }
 
     /// Lower `EnumName.valueOf(s)` — a name-to-constant lookup, raising Java's
@@ -3112,6 +3151,15 @@ impl Compiler {
             {
                 None
             }
+            // The same for the collection interface a user interface extends.
+            Expr::Cast { ty, expr, .. }
+                if self
+                    .expr_class(expr)
+                    .and_then(|c| self.jdk_collection_interface(&c))
+                    .is_some_and(|base| base == *ty) =>
+            {
+                None
+            }
             Expr::Cast { ty, expr, .. } => self
                 .classes
                 .contains_key(ty)
@@ -3132,7 +3180,13 @@ impl Compiler {
                     return self.expr_class(&call);
                 }
                 let arg_tys: Vec<Option<String>> = self.arg_types(args);
-                let ret = self.resolve_static_call(name, &arg_tys)?.ret_name;
+                let resolved = (!self.own_instance_call(name, args))
+                    .then(|| self.resolve_static_call(name, &arg_tys))
+                    .flatten();
+                let Some(resolved) = resolved else {
+                    return self.expr_class(&self.implicit_this_call(name, args, *line)?);
+                };
+                let ret = resolved.ret_name;
                 self.classes.contains_key(&ret).then_some(ret)
             }
             Expr::MethodCall {
@@ -3255,9 +3309,118 @@ impl Compiler {
         args.iter()
             .map(|a| match a {
                 Expr::Var(n) if n == NULL_LITERAL => Some(NULL_LITERAL.to_string()),
+                Expr::Lambda { params, body, .. } => Some(format!(
+                    "{LAMBDA_ARG}{}{}",
+                    self.lambda_shape(body),
+                    params.len()
+                )),
+                Expr::MethodRef { method, .. } => {
+                    let void = method != "new" && self.answers_void(method);
+                    Some(format!("{LAMBDA_ARG}{}", if void { 'v' } else { 'e' }))
+                }
                 _ => self.expr_java_type(a),
             })
             .collect()
+    }
+
+    /// Which functional interfaces a lambda body is compatible with (JLS
+    /// 15.27.2): `v` only one whose method is `void`, `r` only one that answers
+    /// a value, `e` either — a statement expression that has a value, or a
+    /// block that never completes.
+    fn lambda_shape(&self, body: &LambdaBody) -> char {
+        /// Whether `stmts` return a value anywhere, not counting a nested
+        /// lambda's own returns (which are expressions, never visited here).
+        fn returns_value(stmts: &[Stmt]) -> bool {
+            stmts.iter().any(|s| match &s.kind {
+                StmtKind::Return(v) => v.is_some(),
+                StmtKind::If { then, els, .. } => returns_value(then) || returns_value(els),
+                StmtKind::While { body, .. }
+                | StmtKind::DoWhile { body, .. }
+                | StmtKind::For { body, .. }
+                | StmtKind::ForEach { body, .. } => returns_value(body),
+                StmtKind::Labeled { body, .. } => returns_value(std::slice::from_ref(body)),
+                StmtKind::Switch { groups, .. } => groups.iter().any(|g| returns_value(&g.body)),
+                StmtKind::Try {
+                    body,
+                    catches,
+                    finally_body,
+                } => {
+                    returns_value(body)
+                        || catches.iter().any(|c| returns_value(&c.body))
+                        || returns_value(finally_body)
+                }
+                _ => false,
+            })
+        }
+        match body {
+            LambdaBody::Block(stmts) if returns_value(stmts) => 'r',
+            LambdaBody::Block(stmts) => match stmts.last().map(|s| &s.kind) {
+                Some(StmtKind::Throw(_)) => 'e',
+                Some(StmtKind::While {
+                    cond: Expr::Bool(true),
+                    ..
+                }) => 'e',
+                _ => 'v',
+            },
+            LambdaBody::Expr(e) => match e.as_ref() {
+                Expr::Println { .. } => 'v',
+                Expr::Call { name, .. } | Expr::MethodCall { method: name, .. }
+                    if self.answers_void(name) =>
+                {
+                    'v'
+                }
+                Expr::Call { .. }
+                | Expr::MethodCall { .. }
+                | Expr::NewObject { .. }
+                | Expr::Assign { .. }
+                | Expr::IncDec { .. }
+                | Expr::PreIncDec { .. }
+                | Expr::PostIncDec { .. } => 'e',
+                _ => 'r',
+            },
+        }
+    }
+
+    /// Whether every method named `name` that a call could reach is `void`: the
+    /// ones declared, or — when none is — the JDK's of that name.
+    fn answers_void(&self, name: &str) -> bool {
+        let statics = self.methods.get(name).into_iter().flatten();
+        let mut declared = statics.map(|s| s.ret_name.as_str()).chain(
+            self.classes
+                .values()
+                .flat_map(|c| &c.methods)
+                .filter(|m| m.name == name)
+                .map(|m| m.ret.as_str()),
+        );
+        match declared.next() {
+            Some(first) => first == "void" && declared.all(|r| r == "void"),
+            None => matches!(
+                name,
+                "println"
+                    | "print"
+                    | "clear"
+                    | "forEach"
+                    | "sort"
+                    | "addFirst"
+                    | "addLast"
+                    | "putAll"
+                    | "setLength"
+                    | "setCharAt"
+                    | "close"
+                    | "flush"
+                    | "write"
+                    | "shuffle"
+                    | "reverseAll"
+                    | "swap"
+                    | "fill"
+                    | "arraycopy"
+                    | "exit"
+                    | "printStackTrace"
+                    | "newLine"
+                    | "set"
+                    | "gc"
+            ),
+        }
     }
 
     /// Memoized like [`Compiler::expr_generic`], within the same outermost
@@ -3265,6 +3428,39 @@ impl Compiler {
     /// and an unmemoized one would type the whole nest again at every level.
     fn expr_java_type(&self, e: &Expr) -> Option<String> {
         self.memoized(&self.java_type_memo, e, |c| c.expr_java_type_uncached(e))
+    }
+
+    /// Whether a bare `name(args)` calls an instance method of the enclosing
+    /// class rather than the `static` some unrelated class declares by that
+    /// name: the class has the instance method and no `static` that applies.
+    fn own_instance_call(&self, name: &str, args: &[Expr]) -> bool {
+        let Some(class) = self.this_class.as_deref() else {
+            return false;
+        };
+        let own = self.has_instance_method(class, name, args.len())
+            || (args.is_empty()
+                && matches!(name, "name" | "ordinal")
+                && self.classes.get(class).is_some_and(|ci| ci.is_enum));
+        own && self
+            .resolve_static_on(class, name, &self.arg_types(args))
+            .is_none()
+    }
+
+    /// The qualified form of a bare `name(args)` that calls an instance method
+    /// of `this` or of an enclosing instance.
+    fn implicit_this_call(&self, name: &str, args: &[Expr], line: u32) -> Option<Expr> {
+        let class = self.this_class.as_deref()?;
+        let recv = if self.has_instance_method(class, name, args.len()) {
+            Expr::This
+        } else {
+            self.outer_method_recv(name)?
+        };
+        Some(Expr::MethodCall {
+            recv: Box::new(recv),
+            method: name.to_string(),
+            args: args.to_vec(),
+            line,
+        })
     }
 
     fn expr_java_type_uncached(&self, e: &Expr) -> Option<String> {
@@ -3449,7 +3645,11 @@ impl Compiler {
                     return Some(t);
                 }
                 let arg_tys: Vec<Option<String>> = self.arg_types(args);
-                self.resolve_static_call(name, &arg_tys).map(|s| s.ret_name)
+                (!self.own_instance_call(name, args))
+                    .then(|| self.resolve_static_call(name, &arg_tys))
+                    .flatten()
+                    .map(|s| s.ret_name)
+                    .or_else(|| self.expr_java_type(&self.implicit_this_call(name, args, *line)?))
             }
             Expr::MethodCall {
                 recv, method, args, ..
@@ -3498,6 +3698,23 @@ impl Compiler {
                             } else {
                                 "long".to_string()
                             });
+                        }
+                        // `floorDiv`/`ceilDiv` answer at the width of the wider
+                        // operand, `floorMod`/`ceilMod` at the divisor's.
+                        if class == "Math"
+                            && args.len() == 2
+                            && matches!(
+                                method.as_str(),
+                                "floorDiv" | "floorMod" | "ceilDiv" | "ceilMod"
+                            )
+                        {
+                            let long = |e: &Expr| {
+                                self.expr_java_type(e)
+                                    .is_some_and(|t| unwrapped_ty(&t) == "long")
+                            };
+                            let wide =
+                                long(&args[1]) || (method.ends_with("Div") && long(&args[0]));
+                            return Some(if wide { "long" } else { "int" }.to_string());
                         }
                         // The `float` overloads of the bit-pattern statics answer a
                         // `float` (`getExponent(float)` its `int`), so the result
@@ -3681,6 +3898,9 @@ impl Compiler {
         if from == to {
             return Some(0);
         }
+        if let Some(lambda) = from.strip_prefix(LAMBDA_ARG) {
+            return self.lambda_cost(lambda, to);
+        }
         // Phase 1 is *primitive* widening only (JLS 5.1.2). A wrapper is not a
         // primitive here: `Integer` reaching an `int` parameter is unboxing,
         // which belongs to phase 2 below, so `f(1)` against `f(int)`/`f(Integer)`
@@ -3740,6 +3960,33 @@ impl Compiler {
             }
         }
         None
+    }
+
+    /// The cost of passing a lambda (its [`LAMBDA_ARG`] type, less the prefix)
+    /// where a `to` is declared, or `None` when `to` is not a functional
+    /// interface it is compatible with (JLS 15.12.2.1). Where a value-returning
+    /// and a `void` interface both take it the former is the more specific
+    /// (JLS 15.12.2.5) — the rule that sends `submit(() -> f())` to `Callable`.
+    fn lambda_cost(&self, lambda: &str, to: &str) -> Option<u32> {
+        let (shape, arity) = lambda.split_at(1);
+        match self.functional_sam_meta(to) {
+            Some(sam) => {
+                let arity: Option<usize> = arity.parse().ok();
+                if arity.is_some_and(|n| n != sam.param_tys.len()) {
+                    return None;
+                }
+                match (shape, sam.ret == "void") {
+                    ("v", false) | ("r", true) => None,
+                    ("e", true) => Some(1),
+                    _ => Some(0),
+                }
+            }
+            // An erased type variable, or an interface javars does not declare:
+            // possible, and worse than any interface that is known to fit.
+            None if to == "Object" => Some(90),
+            None if self.classes.contains_key(to) || !crate::host::is_jdk_interface(to) => None,
+            None => Some(90),
+        }
     }
 
     /// The number of supertype hops from `from` up to `to` (0 when equal), or
@@ -4796,10 +5043,16 @@ impl Compiler {
                 self.emit_exc_check(line);
                 return Ok(());
             }
+            // Nothing below `rc` can be instantiated, so the only value the
+            // receiver has is `null`: the closure call reports that.
             if targets.is_empty() {
-                return Err(format!(
-                    "javars: no concrete implementation of `{method}` for `{rc}` (line {line})"
-                ));
+                self.expr(recv)?;
+                for a in args {
+                    self.expr(a)?;
+                }
+                let argc = args.len() as u8 + 1;
+                self.emit_raising_builtin(crate::host::JCLOSURE_CALL, argc, line);
+                return Ok(());
             }
         }
         // Virtual path: stash receiver + args in temps (single evaluation), read
@@ -9604,6 +9857,19 @@ impl Compiler {
                 _ => false,
             };
             if strips {
+                // The locale the variable holds may be one javars does not
+                // format in, which is refused rather than ignored.
+                let named_english = matches!(&args[0], Expr::Field { name, .. }
+                    if matches!(name.as_str(), "ROOT" | "US" | "UK" | "ENGLISH" | "CANADA"));
+                if !named_english {
+                    self.expr(&Expr::MethodCall {
+                        recv: Box::new(Expr::Var("Native$".to_string())),
+                        method: "rootLocale".to_string(),
+                        args: vec![args[0].clone(), Expr::Str(method.to_string())],
+                        line,
+                    })?;
+                    self.b.emit(Op::Pop, line);
+                }
                 return self.method_call(recv, method, &args[1..], line);
             }
         }
@@ -10953,6 +11219,37 @@ impl Compiler {
         None
     }
 
+    /// The JDK collection interface the declared interface `rc` extends, when
+    /// a class below it is a JDK collection at runtime ([`jdk_collection_base`]):
+    /// `BlockingQueue` reaches `Queue`, whose members such a receiver answers.
+    ///
+    /// [`jdk_collection_base`]: Compiler::jdk_collection_base
+    fn jdk_collection_interface(&self, rc: &str) -> Option<String> {
+        if !self.classes.get(rc)?.is_interface
+            || !self
+                .implementors(rc)
+                .any(|k| self.jdk_collection_base(k).is_some())
+        {
+            return None;
+        }
+        let mut stack: Vec<&str> = vec![rc];
+        let mut seen: Vec<&str> = Vec::new();
+        while let Some(cur) = stack.pop() {
+            match self.classes.get(cur) {
+                Some(ci) if !seen.contains(&cur) => {
+                    seen.push(cur);
+                    stack.extend(ci.supertypes.iter().map(String::as_str));
+                }
+                Some(_) => {}
+                None if collection_kind(cur).is_some() && cur != "Iterable" => {
+                    return Some(cur.to_string())
+                }
+                None => {}
+            }
+        }
+        None
+    }
+
     /// Whether a user class extending a JDK collection overrides the
     /// collection's `method(argc)` — which makes a call through the
     /// collection's static type (`List<String> l = new Bag(); l.add(…)`)
@@ -10976,7 +11273,9 @@ impl Compiler {
     /// typed, boxed and dispatched exactly as one on the collection is. A type
     /// variable nothing binds is erased to `Object`.
     fn as_jdk_collection(&self, recv: &Expr, rc: &str, line: u32) -> Option<Expr> {
-        let base = self.jdk_collection_base(rc)?;
+        let base = self
+            .jdk_collection_base(rc)
+            .or_else(|| self.jdk_collection_interface(rc))?;
         let own = self
             .expr_java_type(recv)
             .map(|t| crate::ast::generic_parts(&t).1)
@@ -10999,6 +11298,46 @@ impl Compiler {
             expr: Box::new(recv.clone()),
             line,
         })
+    }
+
+    /// A `java.io` constructor that names a file, as the expression that opens
+    /// it: `new FileWriter(f, true)` is `IO$.writer(f, true)`, and `new
+    /// Scanner(file)` a scanner over `IO$.scanned(file)`.
+    fn file_constructor(&self, class: &str, args: &[Expr], line: u32) -> Option<Expr> {
+        if self.classes.contains_key(class) || !self.classes.contains_key("IO$") {
+            return None;
+        }
+        let first = args.first()?;
+        let ty = self.expr_java_type(first);
+        let names_file = matches!(ty.as_deref(), Some("File" | "Path"));
+        let call = |method: &str, args: Vec<Expr>| Expr::MethodCall {
+            recv: Box::new(Expr::Var("IO$".to_string())),
+            method: method.to_string(),
+            args,
+            line,
+        };
+        // The trailing flag of `FileWriter(f, append)`, past any charset.
+        let append = args[1..]
+            .iter()
+            .find(|a| self.expr_java_type(a).as_deref() == Some("boolean"))
+            .cloned()
+            .unwrap_or(Expr::Bool(false));
+        let wrapped = |opened: Expr| Expr::NewObject {
+            class: class.to_string(),
+            args: vec![opened],
+            targs: None,
+            outer: None,
+            line,
+        };
+        match class {
+            "FileReader" => Some(call("reader", vec![first.clone()])),
+            "FileWriter" => Some(call("writer", vec![first.clone(), append])),
+            "Scanner" if names_file => Some(wrapped(call("scanned", vec![first.clone()]))),
+            "PrintWriter" | "PrintStream" if names_file || ty.as_deref() == Some("String") => Some(
+                wrapped(call("writer", vec![first.clone(), Expr::Bool(false)])),
+            ),
+            _ => None,
+        }
     }
 
     /// `super(args)` — or the implicit `super()` — of a class whose superclass
@@ -11231,6 +11570,7 @@ impl Compiler {
         // `#new` static their class answers to.
         if !self.classes.contains_key(class)
             && (is_input_class(class) || is_host_value_class(class))
+            && self.file_constructor(class, args, line).is_none()
         {
             let new_call = Expr::MethodCall {
                 recv: Box::new(Expr::Var(class.to_string())),
@@ -11239,6 +11579,11 @@ impl Compiler {
                 line,
             };
             return self.expr(&new_call);
+        }
+        // `new FileReader("in.txt")`, `new Scanner(path)`: the host reader or
+        // writer over that file, opened by the library's `IO$`.
+        if let Some(opened) = self.file_constructor(class, args, line) {
+            return self.expr(&opened);
         }
         // `new PriorityQueue<>(…)` — every JDK overload but the `SortedSet` one:
         // `()`, `(int)`, `(Comparator)`, `(int, Comparator)`, `(Collection)`.
@@ -11877,7 +12222,7 @@ impl Compiler {
         }
         // A user-defined static method resolves to the native call-frame ABI,
         // choosing the overload that matches the argument types.
-        if self.methods.contains_key(name) {
+        if self.methods.contains_key(name) && !self.own_instance_call(name, args) {
             let arg_tys: Vec<Option<String>> = self.arg_types(args);
             let resolved = self.resolve_static_call(name, &arg_tys).ok_or_else(|| {
                 let sigs: Vec<(&[String], bool)> = self.methods[name]
@@ -13221,6 +13566,7 @@ fn is_static_class(name: &str) -> bool {
             | "Collectors"
             | "Comparator"
             | "Objects"
+            | "Native$"
             // `System`'s statics beyond its two streams, and the input
             // classes, whose constructors `new` lowers to the `#new` static.
             | "System"
@@ -14131,6 +14477,14 @@ fn wrapper_constant(class: &str, name: &str) -> Option<(Value, &'static str)> {
         ("Locale", "UK") => (Value::str("en_GB".to_string()), "Locale"),
         ("Locale", "ENGLISH") => (Value::str("en".to_string()), "Locale"),
         ("Locale", "CANADA") => (Value::str("en_CA".to_string()), "Locale"),
+        // The rest reach `java.text`'s formats, which know their separators;
+        // `String.format` refuses them (see `Native$.rootLocale`).
+        ("Locale", "GERMANY") => (Value::str("de_DE".to_string()), "Locale"),
+        ("Locale", "GERMAN") => (Value::str("de".to_string()), "Locale"),
+        ("Locale", "FRANCE") => (Value::str("fr_FR".to_string()), "Locale"),
+        ("Locale", "FRENCH") => (Value::str("fr".to_string()), "Locale"),
+        ("Locale", "ITALY") => (Value::str("it_IT".to_string()), "Locale"),
+        ("Locale", "JAPAN") => (Value::str("ja_JP".to_string()), "Locale"),
         // `java.nio.charset.StandardCharsets`: a `Charset` is modeled as its
         // canonical name, which is also what its `toString()` answers.
         ("StandardCharsets", "UTF_8") => (Value::str("UTF-8".to_string()), "Charset"),

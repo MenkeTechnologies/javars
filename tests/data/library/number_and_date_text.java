@@ -1,0 +1,15 @@
+import java.util.*; import java.text.*; import java.security.*; import java.nio.charset.StandardCharsets; import java.math.*;
+public class T {
+  public static void main(String[] a) throws Exception {
+    double[] vs = {0, 1, -1.5, 1234.5, 0.125, 2.675, 1e7, 123456789.987, 0.00001, -0.4}; for (String p : new String[]{"0", "#.##", "0.00", "#,##0.00", "000.0", "0.###E0", "#%", "$#,##0.00;($#,##0.00)", "##0.#####E0", "00.00E00"}) { DecimalFormat f = new DecimalFormat(p); StringBuilder sb = new StringBuilder(p + ":"); for (double v : vs) sb.append(' ').append(f.format(v)); System.out.println(sb); }
+    System.out.println(NumberFormat.getCurrencyInstance(Locale.US).format(1234.5) + " " + NumberFormat.getPercentInstance().format(0.256) + " " + NumberFormat.getInstance(Locale.GERMANY).format(1234567.891) + " " + NumberFormat.getIntegerInstance().format(2.5) + " " + new DecimalFormat("#,###").format(new BigDecimal("12345678901234567890.5")) + " " + new DecimalFormat("0.0").parse("12.5abc"));
+    DecimalFormat h = new DecimalFormat("0.0"); h.setRoundingMode(RoundingMode.HALF_UP); System.out.println(h.format(0.25) + " " + h.format(0.35) + " " + h.format(10));
+    System.out.println(MessageFormat.format("Hi {0}, you''ve {1} msgs, {2} {0}", "Al", 1234, true));
+    UUID u = UUID.fromString("123e4567-e89b-12d3-a456-426614174000"); System.out.println(u + " " + u.version() + " " + u.hashCode() + " " + UUID.randomUUID().toString().length() + " " + UUID.randomUUID().version() + " " + u.equals(UUID.fromString(u.toString())));
+    System.out.println(Base64.getEncoder().encodeToString("hello?>".getBytes(StandardCharsets.UTF_8)) + " " + Base64.getUrlEncoder().withoutPadding().encodeToString(new byte[]{-1, -2, -3, -4}) + " " + new String(Base64.getDecoder().decode("aGk="))); try { Base64.getDecoder().decode("a!b"); } catch (IllegalArgumentException e) { System.out.println(e.getMessage()); }
+    MessageDigest md = MessageDigest.getInstance("SHA-1"); md.update("ab".getBytes()); byte[] r = md.digest("c".getBytes()); System.out.println(HexFormat.of().formatHex(r) + " " + r.length); StringBuilder sb = new StringBuilder(); for (byte b : r) sb.append(String.format("%02x", b)); System.out.println(sb); System.out.println(Arrays.toString(HexFormat.of().parseHex("00ff10")));
+    Properties p = new Properties(); p.load(new java.io.StringReader("# c\na=1\nb : two words\nc\\ d=e\\\n   f\nempty=\n! x\nu=\\u0041")); System.out.println(new TreeMap<>(p) + " " + p.getProperty("zz", "def") + " " + p.stringPropertyNames().size());
+    Date d = new Date(0L); System.out.println(d.getTime() + " " + d.before(new Date()) + " " + d.compareTo(new Date(5))); SimpleDateFormat sf = new SimpleDateFormat("yyyy-MM-dd HH:mm:ss"); sf.setTimeZone(TimeZone.getTimeZone("UTC")); System.out.println(sf.format(d) + " " + sf.parse("2024-01-02 03:04:05").getTime());
+    System.out.println(Runtime.getRuntime().availableProcessors() > 0); System.out.println(System.getProperty("user.dir").equals(new java.io.File("").getAbsolutePath()) + " " + System.getProperty("nope", "dd") + " " + System.getProperty("java.io.tmpdir").isEmpty());
+  }
+}

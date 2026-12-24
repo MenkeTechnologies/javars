@@ -16,9 +16,9 @@ at the bottom, and are summarized in the section right after this one.
   — a labeled `break` exits the named loop/`switch`, a labeled `continue` steps
   the named loop. A `for` header takes comma-separated init and update clauses
   (`for (int i = 0, j = n; i < j; i++, j--)`), the init's declarators sharing one
-  type on the rule in the next entry. `synchronized (m) { … }` is a statement too: javars
-  runs one thread, so the monitor is unobservable, but the expression is
-  evaluated exactly once and a `null` monitor throws before the body.
+  type on the rule in the next entry. `synchronized (m) { … }` is a statement too: the
+  expression is evaluated exactly once, a `null` monitor throws before the
+  body, and the monitor is released however the body is left.
 - **Definite assignment (JLS 16).** `src/flow.rs` ports `javac`'s
   `Flow.AssignAnalyzer`: one walk per class with a definitely-assigned and a
   definitely-unassigned bit per local and blank `final` field, split into
@@ -638,8 +638,8 @@ at the bottom, and are summarized in the section right after this one.
   `String index out of range: n` for `setLength` — and `delete`/`replace` clamp
   their end to the length before the check while `substring` does not, which is
   why `delete(2, 100)` truncates and `substring(1, 9)` throws. `StringBuffer`
-  differs only in its class name: javars runs one thread, so the synchronized
-  methods are unobservable. Indices and lengths count UTF-16 units, as the
+  differs only in its class name: a thread is never switched inside one of its
+  methods, so the synchronization is unobservable. Indices and lengths count UTF-16 units, as the
   `String` methods' do: an edit that splits a surrogate pair leaves the halves
   unpaired, one that brings two halves together pairs them, and `reverse`
   keeps every pair in order (the JDK's own swap-back), so a reversed
@@ -1556,12 +1556,28 @@ would reject the sibling-block form that Java accepts, which is the worse error.
   `getClass()` names the anonymous class (`T$1`) as Java's does. Measured on
   `openjdk 27.0.1.1`.
 - **Whole library areas that are not modeled are refused by name**, never run
-  with a guessed meaning: `java.time`,
-  threads and executors (`Thread`, `Executors`, `ConcurrentHashMap`), `UUID`,
-  `Locale`, `Runtime`, and `System.getProperty`. Each is
+  with a guessed meaning: byte streams (`FileInputStream`, `DataOutputStream`,
+  `ByteArrayOutputStream`), `Calendar`, `ProcessBuilder`, `java.net`, and
+  reflection beyond `Class`'s own description of a type. Each is
   ``javars: unknown class `X` `` or ``cannot find symbol: `X` `` at the first
   use, so a program that needs one fails at compile time rather than printing a
   wrong answer.
+- **Threads are coroutines on one OS thread.** `Thread`, monitors and
+  `java.util.concurrent` run concurrently but never in parallel
+  (`src/host/threads.rs`): a thread gives way where it would block, and in a
+  loop once its time slice is spent. That is a schedule Java allows, so a
+  correctly synchronized program cannot tell; one with a data race sees fewer
+  of its lost updates than a JVM shows, and nothing runs faster for having
+  more threads.
+- **No stack traces are kept.** `Throwable.getStackTrace`, `Thread.getStackTrace`
+  and `printStackTrace(PrintWriter)` are refused by name; `printStackTrace()`
+  writes the exceptions to standard error without their `at` lines.
+- **`java.text` and `java.time` format in English, or the root locale.**
+  `NumberFormat` and `DecimalFormat` also know the separators of the other
+  `Locale` constants javars names; `String.format` refuses those locales.
+- **A `System.getProperty` key that describes the JVM** (`java.version`,
+  `java.home`, …) stops the program; those that describe the machine or the
+  user (`user.dir`, `os.name`, `java.io.tmpdir`, …) are answered.
 - **`java.math` is modeled except for a few corners.** `BigInteger`, `BigDecimal`,
   `MathContext` and `RoundingMode` follow the JDK's arithmetic, preferred
   scales, rendering, `%f`/`%e`/`%g` formatting (`Formatter.print(BigDecimal)`)
@@ -1608,8 +1624,7 @@ would reject the sibling-block form that Java accepts, which is the worse error.
   host its `values()` array, so `range` is the constants between the two
   ordinals (`IllegalArgumentException: B > A` when reversed) and
   `complementOf` the ones the set lacks.
-- **`java.lang.StackOverflowError` is not modeled by name in `catch`**, and
-  unbounded recursion runs until the OS stops it (see the entry below).
+
 - ~~**A `\uXXXX` escape that names a lone surrogate is refused.**~~ — fixed.
   A surrogate escape is one UTF-16 unit, as JLS 3.3 makes it: `"\ud83d\ude00"`
   is the one astral character, `"\ud83d".length()` is 1, and `'\ud83d'` is
@@ -1622,8 +1637,12 @@ would reject the sibling-block form that Java accepts, which is the worse error.
   one, text read from `System.in` holding one, and `new String(bytes, …)`
   decoding one are refused with a javars error (Java reads the character).
 
-- **`StackOverflowError` and `OutOfMemoryError` are never raised**, and a
-  program that would provoke either does not fail — it runs until the OS stops
+- **`StackOverflowError` is raised only in a program that names it, and
+  `OutOfMemoryError` never is.** A program that mentions `StackOverflowError`
+  has the depth of the call stack checked on entry to each of its methods, and
+  one past a fixed depth throws. The depth is a constant, not a stack size, so
+  *how deep* a program gets is not the JDK's figure (nor is it the same between
+  two JVM runs). In any other program unbounded recursion runs until the OS stops
   it. javars's call frames are heap-allocated `Vec` entries, not native stack
   frames, so there is no stack to overflow: `static int f(int n) { return f(n+1); }`
   returned nothing after 20s under `gtimeout` (rc=124) where a JVM throws in
@@ -1633,14 +1652,11 @@ would reject the sibling-block form that Java accepts, which is the worse error.
   `Arrays.copyOfRange(new int[]{1}, 0, Integer.MAX_VALUE)` likewise hang where
   the JDK answers `OutOfMemoryError: Requested array size exceeds VM limit`.
   Both are `Error`s, not `Exception`s, but both are catchable and both are
-  therefore observable. Raising them needs a depth counter checked at every call
-  — a `CallBuiltin` in the prologue of every method, which aborts JIT trace
-  recording and taxes every non-recursive call to serve a case a correct program
-  never reaches. Doing it only for methods in a call-graph cycle would confine
-  the cost, and is the shape a fix should take; it is not built. Because neither
-  class is modeled, `catch (StackOverflowError e)` is now a compile error (see
-  the catch-type entry below) rather than an arm that compiles and can never
-  fire.
+  therefore observable. The depth check is a `CallBuiltin` in the prologue of
+  every method, which aborts JIT trace recording and taxes every call, so a
+  program that never names the error does not pay for it. Doing it only for
+  methods in a call-graph cycle would confine the cost, and is the shape an
+  unconditional check should take; it is not built.
 - **A loop that touches an array element does not reach native code.** Every
   `for`, `while` and enhanced `for` is emitted rotated, which is the shape
   fusevm's tracing JIT needs, and `--tiers` reports `reaches native code true`
@@ -1790,8 +1806,9 @@ would reject the sibling-block form that Java accepts, which is the worse error.
   (a port of the JDK's generator, so a seeded sequence is the JDK's),
   `java.util.BitSet`, `java.util.regex.Pattern`/`Matcher`, the
   `Int`/`Long`/`DoubleSummaryStatistics` classes, and `AtomicInteger`/`AtomicLong`/
-  `AtomicBoolean` (whose operations, with one thread, are the plain
-  read-modify-writes they name), and no file, network, or other I/O. A stream is evaluated
+  `AtomicBoolean` (whose operations are the plain read-modify-writes they
+  name, no thread being switched inside one), and the packages of
+  `src/jdklib` — text files, threads, `java.time` and the rest. A stream is evaluated
   in one thread whatever `parallel()` would ask for, which is observable only
   through a side-effecting pipeline's *ordering* — Java makes no ordering
   promise for one either. An iterator over a `Set` is not fail-fast, because a `Set` carries no
@@ -1799,10 +1816,10 @@ would reject the sibling-block form that Java accepts, which is the worse error.
   `ConcurrentModificationException` there too. `Math.powExact` and the
   `unsignedMultiplyExact`/`unsignedPowExact` pair are on the same footing: a
   call is a compile error naming the method. `System` carries its three
-  streams and `exit`, `arraycopy`, `currentTimeMillis`, `nanoTime` and
-  `lineSeparator`; any other member call (`getProperty`, `getenv`,
-  `identityHashCode`, `setOut`) stops the program with
-  ``javars: unsupported static method `System.getProperty` with 1 argument(s)``
+  streams and `exit`, `arraycopy`, `currentTimeMillis`, `nanoTime`,
+  `lineSeparator`, `getProperty`, `getenv` and `identityHashCode`; any other
+  member call (`setOut`) stops the program with
+  ``javars: unsupported static method `System.setOut` with 1 argument(s)``
   when it is reached, and any other field is refused at parse time. A `Scanner` reads in the root locale only, as every
   other javars formatter does, and takes no custom delimiter
   (`useDelimiter`), radix, `findInLine`, or pattern argument.

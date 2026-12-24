@@ -161,7 +161,10 @@ pub fn qualified_throwable(name: &str) -> Option<String> {
 /// keeps it out of the class table on purpose (it is also the erasure of every
 /// type variable), so it is named here directly.
 pub fn qualified_class(name: &str) -> Option<String> {
-    if matches!(name, "Object" | "StringBuilder" | "StringBuffer") {
+    if matches!(
+        name,
+        "Object" | "StringBuilder" | "StringBuffer" | "Record" | "Enum" | "Number"
+    ) {
         return Some(format!("java.lang.{name}"));
     }
     qualified_throwable(name)
@@ -559,7 +562,12 @@ fn declared_names(prog: &Program) -> Vec<String> {
 
 /// Parse a prelude compilation unit and fold its types into `prog`.
 fn merge(prog: &mut Program, src: &str) -> Result<(), String> {
-    let parsed = crate::parser::parse(src)?;
+    fold(prog, crate::parser::parse_library(src)?);
+    Ok(())
+}
+
+/// Fold the types of a parsed library unit into `prog`.
+pub(crate) fn fold(prog: &mut Program, parsed: Program) {
     // Everything except the synthetic entry class (which only exists because a
     // compilation unit must declare a `main`). `__` is not a name any Java
     // program uses for a type, and both prelude units spell theirs that way.
@@ -578,7 +586,6 @@ fn merge(prog: &mut Program, src: &str) -> Result<(), String> {
             .into_iter()
             .filter(|m| !m.owner.starts_with("__")),
     );
-    Ok(())
 }
 
 /// The Java source of the functional interfaces the program does not already

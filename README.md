@@ -266,9 +266,8 @@ Implemented and checked against the reference `java`:
   map key or set element. The methods every class inherits and does not override
   answer from `Object` — `equals` is reference identity, `getClass().getName()`
   is `java.lang.Object`, and `toString()` is the `java.lang.Object@<hash>` form.
-  `synchronized (m) { … }` runs its body after evaluating the monitor once
-  (javars runs one thread, so the lock itself is unobservable) and throws
-  `NullPointerException` for a `null` monitor.
+  `synchronized (m) { … }` holds the monitor for its body, `wait`/`notify`/
+  `notifyAll` hand it over, and a `null` monitor throws `NullPointerException`.
 - **Expressions** — integer (decimal, `0x`, `0b`, octal, `_`-separated) /
   floating / string / char / boolean literals, with JLS 3.3 `\uXXXX` escapes
   translated across the whole source before it is tokenized (so an escape spells
@@ -425,8 +424,7 @@ Implemented and checked against the reference `java`:
   `singleton`/`singletonMap`/`emptySortedSet`/`nCopies`/`emptyList`/`singletonList`,
   the read-only wrappers `Collections.unmodifiableList`/`Set`/`Map`/`Collection`
   (views that follow their target and refuse writes), the empty iterators and
-  enumerations, `Collections.enumeration`/`list`, `AtomicInteger`/`AtomicLong`/`AtomicBoolean` (plain
-  read-modify-write, javars running one thread),
+  enumerations, `Collections.enumeration`/`list`, `AtomicInteger`/`AtomicLong`/`AtomicBoolean`,
   `AbstractMap.SimpleEntry`/`SimpleImmutableEntry` (pairs of their own, the
   first writable through `setValue`),
   `java.util.StringJoiner`,
@@ -508,6 +506,20 @@ Implemented and checked against the reference `java`:
   `descendingIterator()` walks a deque or a `TreeSet` from the end, and a
   local `record`/`enum`/`interface`/`class` declared in a method body runs
   under `javac`'s binary name (`T$1Point`).
+- **Threads and `java.util.concurrent`** — `Thread`, `synchronized`, executors
+  and scheduled pools, `CompletableFuture`, `ForkJoinPool`, locks and
+  conditions, latches, barriers, semaphores, blocking queues, the concurrent
+  collections, atomics, `ThreadLocal`, `Timer`, and shutdown hooks. Threads are
+  coroutines: they interleave where they would block, on one OS thread.
+- **`java.time`** — dates, times, zones, offsets, `Duration`/`Period`,
+  adjusters, `Clock`, and `DateTimeFormatter` patterns, printing and parsing,
+  with the JDK's exception messages.
+- **Files** — `File`, `Path`, `Files` (read, write, walk, copy, move, delete),
+  `FileReader`/`FileWriter`, and a `Scanner` or `PrintWriter` over a file.
+- **Utilities** — `UUID`, `Base64`, `HexFormat`, `Properties`, `Date`,
+  `MessageDigest` (MD5 and the SHA family), `DecimalFormat`, `NumberFormat`,
+  `MessageFormat`, `SimpleDateFormat`, and `Class` objects that answer for their
+  supertypes, components and instances.
 - **`Object.clone()`** — `super.clone()` in a `Cloneable` class is a field-by-field
   copy of the same runtime class (arrays clone too); a class that is not
   `Cloneable` gets `CloneNotSupportedException` naming it.

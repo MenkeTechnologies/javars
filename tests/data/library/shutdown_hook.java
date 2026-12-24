@@ -1,0 +1,2 @@
+import java.util.*;
+public class T { public static void main(String[] a) throws Exception { Runtime r = Runtime.getRuntime(); Thread h = new Thread(() -> System.out.println("no")); r.addShutdownHook(h); System.out.println(r.removeShutdownHook(h) + " " + r.removeShutdownHook(h)); r.addShutdownHook(new Thread(() -> { try { Thread.sleep(5); } catch (InterruptedException e) {} System.out.println("bye"); })); throw new IllegalStateException("end"); } }

@@ -13,6 +13,16 @@ use crate::lexer::{Tok, Token};
 
 /// Parse Java `src` into a [`Program`].
 pub fn parse(src: &str) -> Result<Program, String> {
+    parse_unit(src, false)
+}
+
+/// Parse a unit of [`crate::jdklib`], whose loops are never time-sliced: the
+/// library relies on running uninterrupted between the points it blocks at.
+pub fn parse_library(src: &str) -> Result<Program, String> {
+    parse_unit(src, true)
+}
+
+fn parse_unit(src: &str, is_library: bool) -> Result<Program, String> {
     let tokens = crate::lexer::lex(src)?;
     let mut p = Parser {
         toks: tokens,
@@ -37,10 +47,14 @@ pub fn parse(src: &str) -> Result<Program, String> {
         last_targs: Vec::new(),
         last_targs_wildcard: false,
         last_super_slots: Vec::new(),
+        library: crate::jdklib::Needed::default(),
+        threads: false,
+        monitors: 0,
     };
     // The names declared as classes (not interfaces) anywhere in the unit, so
     // an anonymous class can tell a superclass from an interface even when the
     // type is declared after the `new` that names it.
+    let mut declared = std::collections::HashSet::new();
     for w in p.toks.windows(2) {
         if let (Tok::Class, Tok::Ident(n)) = (&w[0].kind, &w[1].kind) {
             p.class_names.insert(n.clone());
@@ -49,9 +63,64 @@ pub fn parse(src: &str) -> Result<Program, String> {
             if kw == "enum" || kw == "record" {
                 p.class_names.insert(n.clone());
             }
+            if kw == "interface" {
+                declared.insert(n.clone());
+            }
         }
     }
+    declared.extend(p.class_names.iter().cloned());
+    // The JDK types javars supplies as Java source, by the names the unit uses.
+    // `Object`'s monitor methods need the thread runtime whether or not the
+    // program ever names `Thread`.
+    let monitors = p
+        .toks
+        .windows(2)
+        .any(|w| matches!((&w[0].kind, &w[1].kind), (Tok::Ident(n), Tok::LParen) if is_monitor_method(n)))
+        .then_some("Monitor$");
+    let idents = p.toks.iter().filter_map(|t| match &t.kind {
+        Tok::Ident(n) => Some(n.as_str()),
+        _ => None,
+    });
+    let imports = crate::jdklib::Imports::of(&p.toks);
+    p.library = crate::jdklib::closure(idents.chain(monitors), &imports, &declared);
+    p.class_names
+        .extend(p.library.class_names().map(str::to_string));
+    p.threads = !is_library && p.library.has("Thread");
     p.program()
+}
+
+/// The names of `Object`'s monitor methods.
+fn is_monitor_method(name: &str) -> bool {
+    matches!(name, "wait" | "notify" | "notifyAll")
+}
+
+/// Whether a call is one of `Object`'s monitor methods, which are `final`: no
+/// class can declare another of the same name and arity, while the `notify(e)`
+/// of an observer is an ordinary method.
+fn is_monitor_call(name: &str, argc: usize) -> bool {
+    matches!((name, argc), ("wait", 0 | 1) | ("notify" | "notifyAll", 0))
+}
+
+/// `on.wait(…)` / `on.notify()` as the static of `Monitor$` that runs it.
+fn monitor_call(name: &str, on: Expr, mut args: Vec<Expr>, line: u32) -> Expr {
+    args.insert(0, on);
+    Expr::MethodCall {
+        recv: Box::new(Expr::Var("Monitor$".to_string())),
+        method: name.to_string(),
+        args,
+        line,
+    }
+}
+
+/// A call of `Native$.method(args)`, the pseudo-class through which the thread
+/// runtime (`src/host/threads.rs`) is reached.
+pub(crate) fn native_call(method: &str, args: Vec<Expr>, line: u32) -> Expr {
+    Expr::MethodCall {
+        recv: Box::new(Expr::Var("Native$".to_string())),
+        method: method.to_string(),
+        args,
+        line,
+    }
 }
 
 /// One entry of a try-with-resources header. `decl` is the declared type and
@@ -151,6 +220,13 @@ struct Parser {
     anon_supers: Vec<(String, String)>,
     /// Every type the unit declares as a `class`, `enum`, or `record`.
     class_names: std::collections::HashSet<String>,
+    /// The JDK types javars supplies as Java source that this unit needs.
+    library: crate::jdklib::Needed,
+    /// True when the unit can start a thread, so a monitor has to be held and
+    /// a loop that waits on another thread has to let it run.
+    threads: bool,
+    /// How many `synchronized` regions have been lowered, for their locals.
+    monitors: usize,
 }
 
 impl Parser {
@@ -269,6 +345,7 @@ impl Parser {
                 classes,
                 uses_exceptions: self.uses_exceptions,
                 uses_functional: self.uses_functional,
+                library: std::mem::take(&mut self.library),
             }),
             None => Err(
                 "javars: no class declares `public static void main(String[] args)`".to_string(),
@@ -1805,6 +1882,7 @@ impl Parser {
     fn try_any_method(&mut self, owner: &str) -> Result<Option<(Method, bool)>, String> {
         let save = self.pos;
         let mut saw_static = false;
+        let mut saw_synchronized = false;
         let mut access = Access::Package;
         // Modifiers, including interface method modifiers (`default`, `abstract`)
         // and access/other qualifiers, in any order.
@@ -1816,6 +1894,7 @@ impl Parser {
                 Tok::Public => access = Access::Public,
                 Tok::Ident(w) if w == "private" => access = Access::Private,
                 Tok::Ident(w) if w == "protected" => access = Access::Protected,
+                Tok::Ident(w) if w == "synchronized" => saw_synchronized = true,
                 _ => {}
             }
             self.advance();
@@ -1858,7 +1937,19 @@ impl Parser {
             (Vec::new(), true)
         } else {
             self.eat(&Tok::LBrace)?;
-            (self.body_with_params(&params, saw_static)?, false)
+            let body = self.body_with_params(&params, saw_static)?;
+            // A `synchronized` method holds `this`'s monitor, or the class's
+            // when it is static, for as long as it runs (JLS 8.4.3.6).
+            let body = if saw_synchronized && self.threads {
+                let monitor = match saw_static {
+                    true => Expr::ClassLit(owner.to_string()),
+                    false => Expr::This,
+                };
+                vec![Stmt::new(line, self.locked(monitor, body, line))]
+            } else {
+                body
+            };
+            (body, false)
         };
         self.undeclare_generics(method_generics);
         Ok(Some((
@@ -1986,7 +2077,10 @@ impl Parser {
                     || n.starts_with(|c: char| c.is_uppercase()))
         {
             self.advance();
-            ty = self.ident()?;
+            let outer = std::mem::replace(&mut ty, self.ident()?);
+            if let Some(d) = crate::jdklib::qualified(&outer, &ty) {
+                ty = d.to_string();
+            }
         }
         Ok(ty)
     }
@@ -2534,7 +2628,9 @@ impl Parser {
         self.eat(&Tok::LParen)?;
         let cond = self.expression()?;
         self.eat(&Tok::RParen)?;
+        let line = self.line();
         let body = self.braced_or_single()?;
+        let body = self.time_sliced(Some(&cond), body, line);
         Ok(StmtKind::While { cond, body })
     }
 
@@ -2572,7 +2668,9 @@ impl Parser {
         self.eat(&Tok::Semi)?;
         let update = self.for_clause(&Tok::RParen)?;
         self.eat(&Tok::RParen)?;
+        let line = self.line();
         let body = self.braced_or_single()?;
+        let body = self.time_sliced(cond.as_ref(), body, line);
         Ok(StmtKind::For {
             init,
             cond,
@@ -2629,6 +2727,9 @@ impl Parser {
         self.eat(&Tok::RParen)?;
         self.eat(&Tok::LBrace)?;
         let body = self.block()?;
+        if self.threads {
+            return Ok(self.locked(monitor, body, line));
+        }
         let npe = Stmt::new(
             line,
             StmtKind::Throw(Expr::NewObject {
@@ -2650,6 +2751,70 @@ impl Parser {
             then: body,
             els: vec![npe],
         })
+    }
+
+    /// `body` run holding `monitor`: the `monitorenter` / `monitorexit` pair
+    /// `javac` emits, the exit in a `finally`. The monitor expression is
+    /// evaluated once, into a local no Java name can collide with.
+    fn locked(&mut self, monitor: Expr, body: Vec<Stmt>, line: u32) -> StmtKind {
+        self.uses_exceptions = true;
+        self.monitors += 1;
+        let held = format!("#monitor{}", self.monitors);
+        let on = |method: &str| {
+            let args = vec![Expr::Var(held.clone())];
+            Stmt::new(line, StmtKind::Expr(native_call(method, args, line)))
+        };
+        let hold = Stmt::new(
+            line,
+            StmtKind::Local {
+                ty: "Object".to_string(),
+                targs: Vec::new(),
+                wildcard: false,
+                super_slots: Vec::new(),
+                name: held.clone(),
+                init: Some(monitor),
+                is_final: false,
+            },
+        );
+        let run = Stmt::new(
+            line,
+            StmtKind::Try {
+                body,
+                catches: Vec::new(),
+                finally_body: vec![on("monitorExit")],
+            },
+        );
+        StmtKind::If {
+            cond: Expr::Bool(true),
+            then: vec![hold, on("monitorEnter"), run],
+            els: Vec::new(),
+        }
+    }
+
+    /// Let the other threads run once this one's time slice is used up, at the
+    /// top of every iteration of a loop that could be waiting for them. A loop
+    /// whose condition reads only locals cannot be: no other thread can change
+    /// one.
+    fn time_sliced(&self, cond: Option<&Expr>, mut body: Vec<Stmt>, line: u32) -> Vec<Stmt> {
+        if self.threads && cond.is_none_or(|c| !self.reads_only_locals(c)) {
+            let tick = StmtKind::Expr(native_call("tick", Vec::new(), line));
+            body.insert(0, Stmt::new(line, tick));
+        }
+        body
+    }
+
+    /// Whether `e` is arithmetic and comparison over locals and constants. The
+    /// constant `true` is not: such a loop ends by something its body reads.
+    fn reads_only_locals(&self, e: &Expr) -> bool {
+        match e {
+            Expr::Var(v) => self.scope.iter().any(|(n, _)| n == v),
+            Expr::Int(_) | Expr::Long(_) => true,
+            Expr::Binary { lhs, rhs, .. } => {
+                self.reads_only_locals(lhs) && self.reads_only_locals(rhs)
+            }
+            Expr::Field { recv, name } => name == "length" && self.reads_only_locals(recv),
+            _ => false,
+        }
     }
 
     /// Parse `try [(resources)] { .. } catch (Type name) { .. }* [finally { .. }]`.
@@ -2984,12 +3149,14 @@ impl Parser {
 
     fn do_stmt(&mut self) -> Result<StmtKind, String> {
         self.eat(&Tok::Do)?;
+        let line = self.line();
         let body = self.braced_or_single()?;
         self.eat(&Tok::While)?;
         self.eat(&Tok::LParen)?;
         let cond = self.expression()?;
         self.eat(&Tok::RParen)?;
         self.eat(&Tok::Semi)?;
+        let body = self.time_sliced(Some(&cond), body, line);
         Ok(StmtKind::DoWhile { body, cond })
     }
 
@@ -3765,6 +3932,18 @@ impl Parser {
                 if strict_math_alias(&e, &member) {
                     e = Expr::Var("Math".to_string());
                 }
+                // `java.time.LocalDate.of(…)` names the library type its simple
+                // name does, and `Thread.State.NEW` the one standing for it.
+                if package_rooted(&e) && self.library.has(&member) && !self.is(&Tok::LParen) {
+                    e = Expr::Var(member);
+                    continue;
+                }
+                if let Expr::Var(outer) = &e {
+                    if let Some(d) = crate::jdklib::qualified(outer, &member) {
+                        e = Expr::Var(d.to_string());
+                        continue;
+                    }
+                }
                 // A package-qualified functional interface or `Collections`
                 // (`java.util.Comparator.naturalOrder()`) needs the prelude
                 // exactly as its simple name does in the bare-identifier arm.
@@ -3775,6 +3954,10 @@ impl Parser {
                 }
                 if self.is(&Tok::LParen) {
                     let args = self.call_args()?;
+                    if is_monitor_call(&member, args.len()) {
+                        e = monitor_call(&member, e, args, line);
+                        continue;
+                    }
                     // `Map.Entry.comparingByKey()` / `comparingByValue()`, and
                     // the one-comparator forms: `Map.Entry`'s statics are
                     // comparators, declared with `Comparator`'s in the prelude,
@@ -4062,6 +4245,9 @@ impl Parser {
                                 line,
                             });
                         }
+                    }
+                    if is_monitor_call(&name, args.len()) {
+                        return Ok(monitor_call(&name, Expr::This, args, line));
                     }
                     return Ok(Expr::Call { name, args, line });
                 }

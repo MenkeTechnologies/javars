@@ -3410,8 +3410,8 @@ fn an_undeclared_name_is_a_compile_error_not_a_null() {
     //
     // The unmodeled-class case was written as `IntStream.range(0, 3).sum()`.
     // `IntStream` is modeled now, so that spelling stopped testing anything and
-    // `LocalDate` takes its place — a class javars still does not model, which
-    // is what the case is about.
+    // `LocalDate` takes its place: it is modeled too, but nothing here imports
+    // `java.time`, so `javac` cannot find it either.
     for src in [
         "System.out.println(undefinedVar);",
         "int y = undefinedVar + 1; System.out.println(y);",
@@ -4578,15 +4578,15 @@ fn a_catch_type_javars_does_not_model_is_rejected_rather_than_never_matching() {
          catch (TotallyBogusException e) { System.out.println(\"no\"); } } }",
         "javars: unknown class `TotallyBogusException`",
     );
-    // A real JDK throwable javars does not model reaches the same rejection —
-    // `catch (StackOverflowError e)` used to compile and could never fire,
-    // because javars raises no `StackOverflowError` (BUGS.md).
-    rejected(
+    // `StackOverflowError` was rejected with them until runaway recursion
+    // raised one; now the arm is live, so the program runs as the JDK runs it.
+    let (out, _, ok) = run_streams(
         "public class Main { public static void main(String[] a) {\
          try { System.out.println(\"hi\"); }\
          catch (StackOverflowError e) { System.out.println(\"no\"); } } }",
-        "javars: unknown class `StackOverflowError`",
     );
+    assert!(ok);
+    assert_eq!(out, "hi\n");
     // A multi-catch is checked alternative by alternative, so a good first
     // alternative does not launder a bad second one.
     rejected(

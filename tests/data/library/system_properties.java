@@ -1,0 +1,3 @@
+import java.util.*;
+public class T { public static void main(String[] a) { System.out.println(System.getProperty("line.separator").length() + System.getProperty("nope", "dflt") + System.getProperty("nope") + (System.getenv("PATH") != null) + System.getenv("NOPE_X")); System.out.println(System.identityHashCode(null)); Properties p = new Properties(); p.setProperty("k", "v"); System.out.println(p.getProperty("k") + p.getProperty("z", "d") + p);
+ System.out.println(Runtime.getRuntime().availableProcessors() > 0); System.out.println(Runtime.getRuntime().totalMemory() > 0); System.out.println(File()); } static String File(){ return java.io.File.separator; } }

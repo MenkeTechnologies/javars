@@ -609,6 +609,8 @@ impl WKind {
 pub enum Sink {
     Stdout,
     Stderr,
+    /// A file the host holds open, by its index in the host's table.
+    File(u32),
     /// Another writer on the host heap, by handle.
     Handle(u32),
     /// Nowhere: the writer keeps its text.
