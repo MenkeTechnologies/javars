@@ -105,6 +105,9 @@ class TypeNotPresentException extends RuntimeException {
 }
 
 package java.io;
+class IOError extends Error {
+  public IOError(Throwable c) { super(c); }
+}
 
 class FileNotFoundException extends IOException {
   public FileNotFoundException() { }

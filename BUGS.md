@@ -1569,6 +1569,11 @@ would reject the sibling-block form that Java accepts, which is the worse error.
   correctly synchronized program cannot tell; one with a data race sees fewer
   of its lost updates than a JVM shows, and nothing runs faster for having
   more threads.
+- **A compact source file's class is named `Main`**, where `java` names it after
+  the file, which shows only in the binary name of a type declared in it. A
+  statically imported name is taken as hidden throughout the unit by any
+  declaration of that name in it, not only within that declaration's scope; a
+  use outside that scope is then a compile error.
 - **No stack traces are kept.** `Throwable.getStackTrace`, `Thread.getStackTrace`
   and `printStackTrace(PrintWriter)` are refused by name; `printStackTrace()`
   writes the exceptions to standard error without their `at` lines.

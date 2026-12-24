@@ -70,4 +70,9 @@ programs! {
     event_bus_and_cache => 0;
     /// `import module java.base;` makes every package visible.
     module_import => 0;
+    /// Methods, fields and types outside any class, `void main`, and `IO`.
+    compact_source_file => 0;
+    instance_main => 0;
+    /// Single and on-demand static imports, hidden by the unit's own names.
+    static_imports => 0;
 }

@@ -23,7 +23,10 @@ pub fn parse_library(src: &str) -> Result<Program, String> {
 }
 
 fn parse_unit(src: &str, is_library: bool) -> Result<Program, String> {
-    let tokens = crate::lexer::lex(src)?;
+    let mut tokens = crate::lexer::lex(src)?;
+    if !is_library {
+        tokens = crate::unit::expand(tokens);
+    }
     let mut p = Parser {
         toks: tokens,
         pos: 0,

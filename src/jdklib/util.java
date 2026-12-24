@@ -318,3 +318,16 @@ class MessageDigest {
 class SecureRandom extends Random {
   public SecureRandom() { super(); }
 }
+
+/** The console of `java.lang.IO` (JEP 512). */
+class IO {
+  static BufferedReader in$;
+  public static void println(Object o) { System.out.println(o); }
+  public static void println() { System.out.println(); }
+  public static void print(Object o) { System.out.print(o); }
+  public static String readln() {
+    if (in$ == null) in$ = new BufferedReader(new InputStreamReader(System.in));
+    try { return in$.readLine(); } catch (IOException e) { throw new IOError(e); }
+  }
+  public static String readln(String prompt) { print(prompt); System.out.flush(); return readln(); }
+}

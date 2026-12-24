@@ -20,6 +20,7 @@ pub mod jbig;
 pub mod jbigdec;
 pub mod jbitset;
 pub mod jdk_generic_statics;
+pub mod jdk_statics;
 pub mod jdk_supertypes;
 pub mod jdklib;
 pub mod jio;
@@ -37,6 +38,7 @@ pub mod rust_ffi;
 pub mod tiers;
 pub mod unicode_tables;
 pub mod uninames;
+pub mod unit;
 
 pub use banner::version_banner;
 pub use embed::run_program;

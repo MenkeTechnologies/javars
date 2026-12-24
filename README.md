@@ -261,6 +261,9 @@ Implemented and checked against the reference `java`:
   binds to the *declarator* rather than the type, exactly as Java specifies, so
   `int p[] = {1}, q;` declares an `int[]` and an `int` — the suffix is accepted
   on locals, fields, and parameters (`static int add(int xs[], int n)`).
+- **Launching and imports** — `public static void main`, an instance `void main()`,
+  and compact source files (methods and fields outside any class, with `IO`);
+  `import static` by name or on demand, and `import module java.base`.
 - **`java.lang.Object`** — `new Object()` is the fieldless root instance, with a
   distinct identity per allocation: it works as a lock, as a sentinel, and as a
   map key or set element. The methods every class inherits and does not override
